@@ -52,3 +52,13 @@ pip install -r requirements.txt
 pytest -v
 python scripts/orchestrator.py --action dry-run
 ```
+
+## Off-Peak Kaggle TPU Scaling Scheduler (EvoMRNA v4.0.0)
+
+Completely isolated workflow (`.github/workflows/kaggle_tpu_scaling_scheduler.yml`) targeting Kaggle's global TPU off-peak trough (**`04:00–08:59 UTC` = `11:00–15:59 UTC+7`**, probes at **`04:15`, `06:15`, `08:15 UTC`** = **`11:15`, `13:15`, `15:15 UTC+7`**).
+
+- **Kernel**: `tlabtool/evomrna-v4-tpu-scaling-law` (`TpuV5E8`, private dataset `tlabtool/tlabtool-rclone-private-cfg` attached)
+- **Scaling Ladder**: `12M → 28M → 50M → 91M` (`02_configs/v4_0_*_boltzmann_jepa.yaml`), isolated output in `05_runs/v4_0_*`
+- **Summary & Curve**: `05_runs/v4_0_scaling_law_summary/` (`scaling_law_table.csv`, `scaling_law_fit.json`, `evomrna_v4_0_scaling_law_curve.png` at 300 DPI)
+- **Caps**: `max_runs: 6`, `min_launch_interval_hours: 18` after a successful `COMPLETE` session (queue-timeout retries are allowed at the next off-peak probe slot)
+- **Manual Controls (`Actions -> Kaggle Off-Peak TPU Scaling Scheduler -> Run workflow`)**: `tick`, `dry-run`, `launch-now`, `pause`, `resume`, `reset`.

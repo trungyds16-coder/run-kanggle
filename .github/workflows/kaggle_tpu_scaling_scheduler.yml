@@ -1,0 +1,89 @@
+name: Kaggle Off-Peak TPU Scaling Scheduler (EvoMRNA v4.0)
+
+on:
+  schedule:
+    - cron: '15 4,6,8 * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'kernels/nb_evomrna_tpu_scaling/**'
+      - 'scripts/tpu_scaling_orchestrator.py'
+      - 'config/tpu_scaling_schedule.json'
+      - '.github/workflows/kaggle_tpu_scaling_scheduler.yml'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'TPU scaling scheduler action to execute'
+        required: true
+        default: 'tick'
+        type: choice
+        options:
+          - tick
+          - dry-run
+          - launch-now
+          - pause
+          - resume
+          - reset
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kaggle-tlabtool-tpu-scaling
+  cancel-in-progress: false
+
+jobs:
+  tpu-scaling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      EFFECTIVE_ACTION: ${{ github.event_name == 'push' && 'dry-run' || (github.event.inputs.action || 'tick') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt
+
+      - name: Validate Kaggle secrets
+        if: ${{ env.EFFECTIVE_ACTION == 'tick' || env.EFFECTIVE_ACTION == 'dry-run' || env.EFFECTIVE_ACTION == 'launch-now' }}
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          if [ -n "$KAGGLE_API_TOKEN" ]; then
+            echo "Detected KAGGLE_API_TOKEN secret."
+          elif [ -n "$KAGGLE_USERNAME" ] && [ -n "$KAGGLE_KEY" ]; then
+            echo "Detected KAGGLE_USERNAME and KAGGLE_KEY secrets."
+          else
+            echo "::error::Missing Kaggle credentials. Set either KAGGLE_API_TOKEN, or both KAGGLE_USERNAME and KAGGLE_KEY, in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Run off-peak TPU scaling scheduler
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python scripts/tpu_scaling_orchestrator.py --action "$EFFECTIVE_ACTION"
+
+      - name: Commit TPU scaling state update if changed
+        if: ${{ env.EFFECTIVE_ACTION != 'dry-run' }}
+        run: |
+          if git diff --quiet state/tpu_scaling_state.json; then
+            echo "No TPU scaling state changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/tpu_scaling_state.json
+          git commit -m "chore(tpu-state): update TPU scaling scheduler state [skip ci]"
+          git push

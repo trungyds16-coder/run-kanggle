@@ -1,0 +1,11 @@
+{
+  "all_done": false,
+  "active": false,
+  "runs_launched": 0,
+  "consecutive_errors": 0,
+  "last_launched_utc": null,
+  "last_finished_utc": null,
+  "paused": false,
+  "pause_reason": "",
+  "last_action": "initialized_offpeak_tpu_scaling"
+}

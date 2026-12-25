@@ -1,0 +1,20 @@
+{
+  "id": "tlabtool/evomrna-v4-tpu-scaling-law",
+  "title": "EvoMRNA v4 TPU Scaling Law",
+  "code_file": "evomrna-v4-tpu-scaling-law.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": true,
+  "enable_internet": true,
+  "keywords": [],
+  "dataset_sources": [
+    "tlabtool/tlabtool-rclone-private-cfg"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "docker_image": "gcr.io/kaggle-private-byod/python-tpuvm@sha256:271436187e16d0c8fa051669469fdb1bd3aac010303dc452a605d73eba27b42f",
+  "machine_shape": "TpuV5E8"
+}
