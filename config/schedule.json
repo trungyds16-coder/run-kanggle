@@ -10,8 +10,8 @@
     "nb02": {
       "slug": "tlabtool/notebook26dc1c1597",
       "folder": "kernels/nb02",
-      "done_log_regex": "\\[COMPLETE\\]\\s+NB02\\s+v7\\.9.*\\(COMPLETED\\)",
-      "max_runs": 30,
+      "done_log_regex": "\\[NB02 v8\\.0 XONG\\]\\s+status=DONE",
+      "max_runs": 90,
       "min_launch_interval_hours": 20
     },
     "nb09": {

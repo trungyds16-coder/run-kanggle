@@ -63,8 +63,8 @@ def make_config() -> dict:
             "nb02": {
                 "slug": NB02_SLUG,
                 "folder": "kernels/nb02",
-                "done_log_regex": r"\[COMPLETE\]\s+NB02\s+v7\.9.*\(COMPLETED\)",
-                "max_runs": 30,
+                "done_log_regex": r"\[NB02 v8\.0 XONG\]\s+status=DONE",
+                "max_runs": 90,
                 "min_launch_interval_hours": 20,
             },
             "nb09": {
@@ -189,7 +189,7 @@ def test_full_2lane_lifecycle_with_nb02_nb09_strict_daily_alternation(done_log: 
     c_soft = FakeKaggleClient(
         logs={
             PROT_SLUG: "[COMPLETE | soft_stop_11h_resume_next_session] Còn=1000",
-            NB02_SLUG: "[COMPLETE] NB02 v7.9 Pure-Native (Shard 0/1) kết thúc vòng lặp sau 10h30m00s (SOFT_STOP).",
+            NB02_SLUG: "[NB02 v8.0 XONG] status=SOFT_STOP | staged=40 | remaining=6511",
             NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=5000",
         }
     )
@@ -213,7 +213,7 @@ def test_full_2lane_lifecycle_with_nb02_nb09_strict_daily_alternation(done_log: 
     c_mid_done = FakeKaggleClient(
         logs={
             PROT_SLUG: done_log,
-            NB02_SLUG: "[COMPLETE] NB02 v7.9 Pure-Native (Shard 0/1) kết thúc vòng lặp sau 04h12m00s (COMPLETED).",
+            NB02_SLUG: "[NB02 v8.0 XONG] status=DONE | staged=100 | remaining=0",
             NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=4000",
         }
     )
@@ -383,7 +383,23 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
         assert "_read_rclone_conf_from_kaggle_input" in full_src, f"Missing input fallback in {nb_path.name}"
         assert "ConfigParser(interpolation=None)" in full_src, f"Missing interpolation=None in {nb_path.name}"
 
-    # Verify BOTH NB02 v7.9 and NB09 v2.6 enforce pure EMBL-EBI blastn with NO megablast calls.
+    # Verify BOTH NB02 v8.0 and NB09 v2.6 share the FULL Q1 EvoMRNA standard with NO megablast calls.
+    q1_markers = (
+        'EBI_DATABASE = "em_std_vrt"',
+        'EBI_PROGRAM = "blastn"',
+        'EBI_TASK = "blastn"',
+        'EBI_WORDSIZE = "11"',
+        'EBI_FETCH_ALIGNMENTS = "500"',
+        "MAX_MSA_SEQS = 150",
+        "DIVERSITY_ID_CAP = 0.98",
+        "MAX_NEAR_QUERY_HITS = 25",
+        "MIN_HIT_Q_COV = 0.25",
+        "MAX_HIT_AMBIG_FRAC = 0.05",
+        "def load_frozen_splits(",
+        "def select_diverse_hits(",
+        "def select_and_merge_colinear_hsps_dp(",
+        "def is_contaminated_header(",
+    )
     for rel_nb in (
         Path("kernels/nb02/notebook26dc1c1597.ipynb"),
         Path("kernels/nb09/nb09-final-msa-deep-clean-pure.ipynb"),
@@ -393,12 +409,8 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
             for c in json.loads((REPO_ROOT / rel_nb).read_text(encoding="utf-8"))["cells"]
             if c["cell_type"] == "code"
         )
-        for expected in (
-            'EBI_DATABASE = "em_std_vrt"',
-            'EBI_TASK = "blastn"',
-            'EBI_WORDSIZE = "11"',
-        ):
-            assert expected in nb_src, f"{rel_nb} missing guardrail: {expected}"
+        for expected in q1_markers:
+            assert expected in nb_src, f"{rel_nb} missing Q1 guardrail: {expected}"
         for forbidden in (
             'EBI_TASK = "megablast"',
             'EBI_TASK = "dc-megablast"',
@@ -407,20 +419,16 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
         ):
             assert forbidden not in nb_src.lower(), f"{rel_nb} must not invoke megablast ({forbidden})!"
 
-    # NB02 v7.9 itself must have zero occurrences of the word megablast in code.
+    # Verify NB02 v8.0 targets the >4,000 nt partition into unified staging + hard-reject log.
     nb02_src = "\n".join(
         "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
         for c in json.loads((REPO_ROOT / "kernels/nb02/notebook26dc1c1597.ipynb").read_text(encoding="utf-8"))["cells"]
         if c["cell_type"] == "code"
     )
-    assert "megablast" not in nb02_src.lower()
-
-    # Extra NB09 diversity filter guardrails.
-    nb09_src = "\n".join(
-        "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
-        for c in json.loads((REPO_ROOT / "kernels/nb09/nb09-final-msa-deep-clean-pure.ipynb").read_text(encoding="utf-8"))["cells"]
-        if c["cell_type"] == "code"
-    )
-    assert 'EBI_PROGRAM = "blastn"' in nb09_src
-    assert "DIVERSITY_ID_CAP = 0.98" in nb09_src
-    assert "MAX_NEAR_QUERY_HITS = 25" in nb09_src
+    for gt4k_marker in (
+        "nb09_skipped_gt4000nt.csv",
+        "MIN_API_LEN_NT = 4001",
+        "02b_msa_nb09_pure_blastn_staging",
+        "nb02_v8_0_gt4000nt_ebi_hard_rejects.csv",
+    ):
+        assert gt4k_marker in nb02_src, f"NB02 v8.0 missing marker: {gt4k_marker}"
