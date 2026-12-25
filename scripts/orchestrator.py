@@ -251,11 +251,15 @@ def step(
             return str((repo_root / raw_folder).resolve())
         return raw_folder
 
-    # 4. State machine transitions.
+    # 4. State machine transitions (direct handoff allowed when cooldown_minutes == 0).
+    state_changed = False
+    transition_notes: list[str] = []
+
     if phase == "WAIT_INITIAL_NB09":
         nb09_status = statuses["nb09"]
         new_state["last_finished_utc"] = now_iso
         new_state["active_job"] = None
+        active_job = None
         note = f"status={nb09_status}"
         if nb09_status == "COMPLETE":
             is_done, log_note = _check_log_done(
@@ -267,38 +271,36 @@ def step(
                 new_state["nb09_done"] = True
             note = f"{note}, {log_note}"
         new_state["phase"] = "RUN_NB02"
+        phase = "RUN_NB02"
         new_state["last_action"] = "initial_nb09_finished_queued_nb02"
-        return {
-            "state": new_state,
-            "state_changed": True,
-            "launched": None,
-            "statuses": statuses,
-            "message": (
-                f"WAIT_INITIAL_NB09 -> RUN_NB02 ({note}). "
-                "Cooldown started; NB02 will launch on a subsequent tick."
-            ),
-            "exit_code": 0,
-        }
+        state_changed = True
+        transition_notes.append(f"WAIT_INITIAL_NB09 -> RUN_NB02 ({note})")
 
     if phase == "RUN_NB02":
         if active_job == "nb02":
             nb02_status = statuses["nb02"]
             new_state["last_finished_utc"] = now_iso
             new_state["active_job"] = None
+            active_job = None
             if nb02_status == "COMPLETE":
                 new_state["nb02_completed"] = True
                 new_state["consecutive_errors"]["nb02"] = 0
+                state_changed = True
                 if new_state.get("nb09_done"):
                     new_state["phase"] = "ALL_DONE"
                     new_state["last_action"] = "nb02_complete_all_done"
-                    msg = "RUN_NB02 -> ALL_DONE (nb02 COMPLETE and nb09 already DONE)."
-                else:
-                    new_state["phase"] = "LOOP_NB09"
-                    new_state["last_action"] = "nb02_complete_queued_nb09"
-                    msg = (
-                        "RUN_NB02 -> LOOP_NB09 (nb02 COMPLETE). "
-                        "Cooldown started; NB09 will launch on a subsequent tick."
-                    )
+                    return {
+                        "state": new_state,
+                        "state_changed": True,
+                        "launched": None,
+                        "statuses": statuses,
+                        "message": "RUN_NB02 -> ALL_DONE (nb02 COMPLETE and nb09 already DONE).",
+                        "exit_code": 0,
+                    }
+                new_state["phase"] = "LOOP_NB09"
+                phase = "LOOP_NB09"
+                new_state["last_action"] = "nb02_complete_queued_nb09"
+                transition_notes.append("RUN_NB02 -> LOOP_NB09 (nb02 COMPLETE)")
             else:
                 count = int(new_state["consecutive_errors"].get("nb02", 0)) + 1
                 new_state["consecutive_errors"]["nb02"] = count
@@ -308,49 +310,59 @@ def step(
                     new_state["paused"] = True
                     new_state["pause_reason"] = f"nb02_{nb02_status.lower()}_x{count}"
                     msg += f" Circuit breaker triggered: PAUSED ({new_state['pause_reason']})."
+                return {
+                    "state": new_state,
+                    "state_changed": True,
+                    "launched": None,
+                    "statuses": statuses,
+                    "message": msg,
+                    "exit_code": 0,
+                }
+
+        if phase == "RUN_NB02":
+            rem = _cooldown_remaining_minutes(new_state, config, current_time)
+            if rem > 0:
+                prefix = "; ".join(transition_notes)
+                msg = (
+                    f"{prefix}. Cooldown waiting {rem:.1f}m before launching nb02."
+                    if prefix
+                    else f"COOLDOWN: waiting {rem:.1f}m before launching nb02."
+                )
+                return {
+                    "state": new_state,
+                    "state_changed": state_changed,
+                    "launched": None,
+                    "statuses": statuses,
+                    "message": msg,
+                    "exit_code": 0,
+                }
+
+            folder = _folder_path("nb02")
+            if not dry_run:
+                client.push_kernel(folder)
+            new_state["active_job"] = "nb02"
+            new_state["last_launched_job"] = "nb02"
+            new_state["last_launched_utc"] = now_iso
+            new_state["nb02_runs_launched"] = int(new_state.get("nb02_runs_launched", 0)) + 1
+            new_state["last_action"] = "launched_nb02" if not dry_run else "dry_run_would_launch_nb02"
+            action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
+            launch_msg = f"{action_verb} nb02 ({jobs['nb02']['slug']}) run #{new_state['nb02_runs_launched']}."
+            msg = f"{'; '.join(transition_notes)}. {launch_msg}" if transition_notes else launch_msg
             return {
                 "state": new_state,
                 "state_changed": True,
-                "launched": None,
+                "launched": None if dry_run else "nb02",
                 "statuses": statuses,
                 "message": msg,
                 "exit_code": 0,
             }
-
-        rem = _cooldown_remaining_minutes(new_state, config, current_time)
-        if rem > 0:
-            return {
-                "state": new_state,
-                "state_changed": False,
-                "launched": None,
-                "statuses": statuses,
-                "message": f"COOLDOWN: waiting {rem:.1f}m before launching nb02.",
-                "exit_code": 0,
-            }
-
-        folder = _folder_path("nb02")
-        if not dry_run:
-            client.push_kernel(folder)
-        new_state["active_job"] = "nb02"
-        new_state["last_launched_job"] = "nb02"
-        new_state["last_launched_utc"] = now_iso
-        new_state["nb02_runs_launched"] = int(new_state.get("nb02_runs_launched", 0)) + 1
-        new_state["last_action"] = "launched_nb02" if not dry_run else "dry_run_would_launch_nb02"
-        action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
-        return {
-            "state": new_state,
-            "state_changed": True,
-            "launched": None if dry_run else "nb02",
-            "statuses": statuses,
-            "message": f"{action_verb} nb02 ({jobs['nb02']['slug']}) run #{new_state['nb02_runs_launched']}.",
-            "exit_code": 0,
-        }
 
     if phase == "LOOP_NB09":
         if active_job == "nb09":
             nb09_status = statuses["nb09"]
             new_state["last_finished_utc"] = now_iso
             new_state["active_job"] = None
+            active_job = None
             if nb09_status == "COMPLETE":
                 new_state["consecutive_errors"]["nb09"] = 0
                 is_done, log_note = _check_log_done(
@@ -358,17 +370,21 @@ def step(
                     jobs["nb09"]["slug"],
                     jobs["nb09"].get("done_log_regex"),
                 )
+                state_changed = True
                 if is_done:
                     new_state["nb09_done"] = True
                     new_state["phase"] = "ALL_DONE"
                     new_state["last_action"] = "nb09_reached_done"
-                    msg = f"LOOP_NB09 -> ALL_DONE (nb09 COMPLETE, {log_note})."
-                else:
-                    new_state["last_action"] = "nb09_chunk_complete_waiting_cooldown"
-                    msg = (
-                        f"NB09 chunk COMPLETE ({log_note}). "
-                        "Cooldown started; next NB09 chunk will launch on a subsequent tick."
-                    )
+                    return {
+                        "state": new_state,
+                        "state_changed": True,
+                        "launched": None,
+                        "statuses": statuses,
+                        "message": f"LOOP_NB09 -> ALL_DONE (nb09 COMPLETE, {log_note}).",
+                        "exit_code": 0,
+                    }
+                new_state["last_action"] = "nb09_chunk_complete_waiting_cooldown"
+                transition_notes.append(f"NB09 chunk COMPLETE ({log_note})")
             else:
                 count = int(new_state["consecutive_errors"].get("nb09", 0)) + 1
                 new_state["consecutive_errors"]["nb09"] = count
@@ -378,37 +394,44 @@ def step(
                     new_state["paused"] = True
                     new_state["pause_reason"] = f"nb09_{nb09_status.lower()}_x{count}"
                     msg += f" Circuit breaker triggered: PAUSED ({new_state['pause_reason']})."
-            return {
-                "state": new_state,
-                "state_changed": True,
-                "launched": None,
-                "statuses": statuses,
-                "message": msg,
-                "exit_code": 0,
-            }
+                return {
+                    "state": new_state,
+                    "state_changed": True,
+                    "launched": None,
+                    "statuses": statuses,
+                    "message": msg,
+                    "exit_code": 0,
+                }
 
         runs_launched = int(new_state.get("nb09_runs_launched", 0))
         if runs_launched >= max_nb09_runs:
             new_state["paused"] = True
             new_state["pause_reason"] = "nb09_max_runs_reached"
             new_state["last_action"] = "paused_max_nb09_runs"
+            prefix = f"{'; '.join(transition_notes)}. " if transition_notes else ""
             return {
                 "state": new_state,
                 "state_changed": True,
                 "launched": None,
                 "statuses": statuses,
-                "message": f"PAUSED: nb09_runs_launched={runs_launched} reached max_nb09_runs={max_nb09_runs}.",
+                "message": f"{prefix}PAUSED: nb09_runs_launched={runs_launched} reached max_nb09_runs={max_nb09_runs}.",
                 "exit_code": 0,
             }
 
         rem = _cooldown_remaining_minutes(new_state, config, current_time)
         if rem > 0:
+            prefix = "; ".join(transition_notes)
+            msg = (
+                f"{prefix}. Cooldown waiting {rem:.1f}m before launching nb09."
+                if prefix
+                else f"COOLDOWN: waiting {rem:.1f}m before launching nb09."
+            )
             return {
                 "state": new_state,
-                "state_changed": False,
+                "state_changed": state_changed,
                 "launched": None,
                 "statuses": statuses,
-                "message": f"COOLDOWN: waiting {rem:.1f}m before launching nb09.",
+                "message": msg,
                 "exit_code": 0,
             }
 
@@ -426,12 +449,14 @@ def step(
             else f"dry_run_would_launch_nb09_run_{new_runs}"
         )
         action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
+        launch_msg = f"{action_verb} nb09 ({jobs['nb09']['slug']}) run #{new_runs}."
+        msg = f"{'; '.join(transition_notes)}. {launch_msg}" if transition_notes else launch_msg
         return {
             "state": new_state,
             "state_changed": True,
             "launched": None if dry_run else "nb09",
             "statuses": statuses,
-            "message": f"{action_verb} nb09 ({jobs['nb09']['slug']}) run #{new_runs}.",
+            "message": msg,
             "exit_code": 0,
         }
 

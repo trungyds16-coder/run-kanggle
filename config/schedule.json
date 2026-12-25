@@ -11,9 +11,9 @@
       "done_log_regex": null
     }
   },
-  "cooldown_minutes": 10,
+  "cooldown_minutes": 0,
   "min_launch_interval_minutes": 20,
   "launch_grace_minutes": 5,
-  "max_consecutive_errors": 2,
+  "max_consecutive_errors": 1,
   "max_nb09_runs": 20
 }

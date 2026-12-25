@@ -2,7 +2,12 @@ name: Kaggle Sequential Scheduler (tlabtool)
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '0 */12 * * *'
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'state/queue_state.json'
   workflow_dispatch:
     inputs:
       action:
@@ -29,6 +34,8 @@ jobs:
   orchestrate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      EFFECTIVE_ACTION: ${{ github.event_name == 'push' && 'dry-run' || (github.event.inputs.action || 'tick') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,13 +49,18 @@ jobs:
         run: pip install -q -r requirements.txt
 
       - name: Validate Kaggle secrets
-        if: ${{ (github.event.inputs.action || 'tick') == 'tick' || (github.event.inputs.action || 'tick') == 'dry-run' }}
+        if: ${{ env.EFFECTIVE_ACTION == 'tick' || env.EFFECTIVE_ACTION == 'dry-run' }}
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
-          if [ -z "$KAGGLE_USERNAME" ] || [ -z "$KAGGLE_KEY" ]; then
-            echo "::error::Missing KAGGLE_USERNAME or KAGGLE_KEY repository secret. Configure both in Settings -> Secrets and variables -> Actions."
+          if [ -n "$KAGGLE_API_TOKEN" ]; then
+            echo "Detected KAGGLE_API_TOKEN secret."
+          elif [ -n "$KAGGLE_USERNAME" ] && [ -n "$KAGGLE_KEY" ]; then
+            echo "Detected KAGGLE_USERNAME and KAGGLE_KEY secrets."
+          else
+            echo "::error::Missing Kaggle credentials. Set either KAGGLE_API_TOKEN, or both KAGGLE_USERNAME and KAGGLE_KEY, in Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
@@ -56,11 +68,12 @@ jobs:
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
-          python scripts/orchestrator.py --action "${{ github.event.inputs.action || 'tick' }}"
+          python scripts/orchestrator.py --action "$EFFECTIVE_ACTION"
 
       - name: Commit state update if changed
-        if: ${{ (github.event.inputs.action || 'tick') != 'dry-run' }}
+        if: ${{ env.EFFECTIVE_ACTION != 'dry-run' }}
         run: |
           if git diff --quiet state/queue_state.json; then
             echo "No state changes to commit."

@@ -140,7 +140,7 @@ def test_wait_initial_nb09_soft_stop_and_done_detection() -> None:
     assert r_run["state_changed"] is False
     assert c_run.pushed == []
 
-    # Complete with SOFT_STOP -> RUN_NB02, nb09_done remains False, no immediate push.
+    # With non-zero cooldown, transition happens and waits before pushing.
     c_soft = FakeKaggleClient(
         {NB09_SLUG: "COMPLETE", NB02_SLUG: "COMPLETE"},
         logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | staged=100"},
@@ -161,6 +161,95 @@ def test_wait_initial_nb09_soft_stop_and_done_detection() -> None:
     r_done = orchestrator.step(st, cfg, c_done, now=T0)
     assert r_done["state"]["phase"] == "RUN_NB02"
     assert r_done["state"]["nb09_done"] is True
+
+
+def test_direct_handoff_when_cooldown_zero() -> None:
+    cfg = make_config()
+    cfg["cooldown_minutes"] = 0
+    cfg["max_consecutive_errors"] = 1
+
+    # 1. WAIT_INITIAL_NB09 -> transitions and launches nb02 on the same tick.
+    st = make_state(last_launched_utc="2026-12-25T10:00:00Z")
+    c_soft = FakeKaggleClient(
+        {NB09_SLUG: "CANCEL_ACKNOWLEDGED", NB02_SLUG: "COMPLETE"},
+        logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=5000"},
+    )
+    r1 = orchestrator.step(st, cfg, c_soft, now=T0, repo_root=REPO_ROOT)
+    assert r1["state_changed"] is True
+    assert r1["launched"] == "nb02"
+    assert r1["state"]["phase"] == "RUN_NB02"
+    assert r1["state"]["active_job"] == "nb02"
+    assert len(c_soft.pushed) == 1
+    assert c_soft.pushed[0].endswith(str(Path("kernels/nb02")))
+
+    # 2. RUN_NB02 COMPLETE -> transitions to LOOP_NB09 and launches nb09 on the same tick.
+    c_ok = FakeKaggleClient({NB09_SLUG: "COMPLETE", NB02_SLUG: "COMPLETE"})
+    r2 = orchestrator.step(r1["state"], cfg, c_ok, now=T0 + timedelta(hours=1), repo_root=REPO_ROOT)
+    assert r2["state_changed"] is True
+    assert r2["launched"] == "nb09"
+    assert r2["state"]["phase"] == "LOOP_NB09"
+    assert r2["state"]["nb02_completed"] is True
+    assert r2["state"]["active_job"] == "nb09"
+    assert r2["state"]["nb09_runs_launched"] == 1
+
+    # 3. LOOP_NB09 SOFT_STOP -> launches next nb09 chunk on the same tick.
+    r3 = orchestrator.step(r2["state"], cfg, c_soft_done := FakeKaggleClient(
+        {NB09_SLUG: "COMPLETE", NB02_SLUG: "COMPLETE"},
+        logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=2000"},
+    ), now=T0 + timedelta(hours=12), repo_root=REPO_ROOT)
+    assert r3["state_changed"] is True
+    assert r3["launched"] == "nb09"
+    assert r3["state"]["phase"] == "LOOP_NB09"
+    assert r3["state"]["nb09_runs_launched"] == 2
+    assert len(c_soft_done.pushed) == 1
+
+    # 4. LOOP_NB09 DONE -> ALL_DONE, no launch.
+    c_done = FakeKaggleClient(
+        {NB09_SLUG: "COMPLETE", NB02_SLUG: "COMPLETE"},
+        logs={NB09_SLUG: "[PHA 2 XONG] status=DONE | staged=12000"},
+    )
+    r4 = orchestrator.step(r3["state"], cfg, c_done, now=T0 + timedelta(hours=24), repo_root=REPO_ROOT)
+    assert r4["state"]["phase"] == "ALL_DONE"
+    assert r4["state"]["nb09_done"] is True
+    assert r4["launched"] is None
+    assert c_done.pushed == []
+
+
+def test_immediate_pause_on_first_error_when_max_consecutive_errors_is_one() -> None:
+    cfg = make_config()
+    cfg["cooldown_minutes"] = 0
+    cfg["max_consecutive_errors"] = 1
+
+    c_err = FakeKaggleClient({NB09_SLUG: "ERROR", NB02_SLUG: "CANCEL_ACKNOWLEDGED"})
+
+    st2 = make_state(phase="RUN_NB02", active_job="nb02", last_launched_utc="2026-12-25T11:00:00Z")
+    r2 = orchestrator.step(st2, cfg, c_err, now=T0)
+    assert r2["exit_code"] == 0
+    assert r2["launched"] is None
+    assert r2["state"]["paused"] is True
+    assert r2["state"]["pause_reason"] == "nb02_cancel_acknowledged_x1"
+
+    st9 = make_state(phase="LOOP_NB09", nb02_completed=True, active_job="nb09", last_launched_utc="2026-12-25T11:00:00Z")
+    r9 = orchestrator.step(st9, cfg, c_err, now=T0)
+    assert r9["exit_code"] == 0
+    assert r9["launched"] is None
+    assert r9["state"]["paused"] is True
+    assert r9["state"]["pause_reason"] == "nb09_error_x1"
+
+
+def test_direct_handoff_still_respects_min_launch_interval() -> None:
+    cfg = make_config()
+    cfg["cooldown_minutes"] = 0
+    cfg["min_launch_interval_minutes"] = 20
+    st = make_state(last_launched_utc="2026-12-25T11:50:00Z")  # 10m ago (< 20m min interval)
+    client = FakeKaggleClient({NB09_SLUG: "CANCEL_ACKNOWLEDGED", NB02_SLUG: "COMPLETE"})
+
+    res = orchestrator.step(st, cfg, client, now=T0, repo_root=REPO_ROOT)
+    assert res["state_changed"] is True
+    assert res["state"]["phase"] == "RUN_NB02"
+    assert res["launched"] is None
+    assert client.pushed == []
+    assert "Cooldown waiting 10.0m" in res["message"]
 
 
 def test_cooldown_and_min_launch_interval_enforced() -> None:
