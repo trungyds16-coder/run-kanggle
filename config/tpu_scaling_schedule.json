@@ -4,10 +4,11 @@
     "slug": "tlabtool/evomrna-v4-tpu-scaling-law",
     "folder": "kernels/nb_evomrna_tpu_scaling",
     "done_log_regex": "\\[EVOMRNA_V4_SCALING_ALL_DONE\\]\\s+status=DONE",
-    "max_runs": 6,
+    "max_runs": 60,
+    "max_completed_sessions": 10,
     "min_launch_interval_hours": 18
   },
-  "off_peak_utc_hours": [4, 5, 6, 7, 8],
+  "off_peak_utc_hours": [3, 4, 5, 6, 7, 8, 9],
   "launch_grace_minutes": 5,
   "max_consecutive_errors": 3
 }

@@ -2,7 +2,7 @@ name: Kaggle Off-Peak TPU Scaling Scheduler (EvoMRNA v4.0)
 
 on:
   schedule:
-    - cron: '15 4,6,8 * * *'
+    - cron: '30 3,8 * * *'
   push:
     branches:
       - main

@@ -2,10 +2,12 @@
   "all_done": false,
   "active": false,
   "runs_launched": 0,
+  "completed_sessions": 0,
+  "queue_cancels": 0,
   "consecutive_errors": 0,
   "last_launched_utc": null,
   "last_finished_utc": null,
   "paused": false,
   "pause_reason": "",
-  "last_action": "initialized_offpeak_tpu_scaling"
+  "last_action": "initialized_long_horizon_offpeak_tpu_scaling"
 }

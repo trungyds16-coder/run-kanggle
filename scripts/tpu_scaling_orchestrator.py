@@ -41,6 +41,8 @@ def _ensure_state_fields(state: dict[str, Any]) -> None:
     state.setdefault("all_done", False)
     state.setdefault("active", False)
     state.setdefault("runs_launched", 0)
+    state.setdefault("completed_sessions", 0)
+    state.setdefault("queue_cancels", 0)
     state.setdefault("consecutive_errors", 0)
     state.setdefault("last_launched_utc", None)
     state.setdefault("last_finished_utc", None)
@@ -88,9 +90,10 @@ def step_tpu(
     job = config["job"]
     slug = str(job["slug"])
     raw_folder = str(job["folder"])
-    max_runs = int(job.get("max_runs", 6))
+    max_runs = int(job.get("max_runs", 60))
+    max_completed_sessions = int(job.get("max_completed_sessions", 10))
     min_interval_hours = float(job.get("min_launch_interval_hours", 18))
-    off_peak_hours = {int(h) for h in config.get("off_peak_utc_hours", [4, 5, 6, 7, 8])}
+    off_peak_hours = {int(h) for h in config.get("off_peak_utc_hours", [3, 4, 5, 6, 7, 8, 9])}
     grace_min = float(config.get("launch_grace_minutes", 5))
     max_errors = int(config.get("max_consecutive_errors", 3))
 
@@ -173,6 +176,7 @@ def step_tpu(
         new_state["last_finished_utc"] = now_iso
         state_changed = True
         if status == "COMPLETE":
+            new_state["completed_sessions"] = int(new_state.get("completed_sessions", 0)) + 1
             new_state["consecutive_errors"] = 0
             is_done, log_note = _check_log_done(client, slug, job.get("done_log_regex"))
             if is_done:
@@ -186,13 +190,23 @@ def step_tpu(
                     "message": f"ALL_DONE ({log_note}). EvoMRNA v4.0.0 scaling ladder complete.",
                     "exit_code": 0,
                 }
-            notes.append(f"previous session COMPLETE ({log_note})")
+            new_state["last_action"] = "tpu_session_complete_partial"
+            notes.append(
+                f"previous session COMPLETE ({log_note}, completed_sessions={new_state['completed_sessions']}/{max_completed_sessions})"
+            )
+        elif status == "CANCEL_ACKNOWLEDGED":
+            # Scarce-TPU queue drop: do NOT increment consecutive_errors or trip circuit breaker.
+            new_state["queue_cancels"] = int(new_state.get("queue_cancels", 0)) + 1
+            new_state["last_action"] = "tpu_queue_cancelled_will_retry"
+            notes.append(
+                f"{slug} ended with CANCEL_ACKNOWLEDGED (queue_cancels={new_state['queue_cancels']}; will retry next off-peak slot)"
+            )
         else:
             count = int(new_state.get("consecutive_errors", 0)) + 1
             new_state["consecutive_errors"] = count
             msg = f"{slug} ended with {status} (consecutive_errors={count}/{max_errors})."
             if count >= max_errors:
-                reason = f"tpu_scaling_{status.lower()}_x{count}"
+                reason = f"tpu_scaling_error_x{count}"
                 new_state["paused"] = True
                 new_state["pause_reason"] = reason
                 new_state["last_action"] = "circuit_breaker_paused"
@@ -204,8 +218,27 @@ def step_tpu(
                     "message": f"{msg} Circuit breaker triggered: PAUSED ({reason}).",
                     "exit_code": 0,
                 }
-            new_state["last_action"] = f"tpu_retry_pending_{status.lower()}"
+            new_state["last_action"] = "tpu_retry_pending_error"
             notes.append(msg)
+
+    # Check max_completed_sessions cap (bounds real TPU compute sessions once slots open).
+    completed_sessions = int(new_state.get("completed_sessions", 0))
+    if completed_sessions >= max_completed_sessions:
+        new_state["paused"] = True
+        new_state["pause_reason"] = "max_completed_sessions_reached"
+        new_state["last_action"] = "max_completed_sessions_paused"
+        prefix = f"{'; '.join(notes)}. " if notes else ""
+        return {
+            "state": new_state,
+            "state_changed": True,
+            "launched": False,
+            "status": status,
+            "message": (
+                f"{prefix}PAUSED: completed_sessions={completed_sessions} reached "
+                f"max_completed_sessions={max_completed_sessions}."
+            ),
+            "exit_code": 0,
+        }
 
     # Check max_runs cap.
     runs_launched = int(new_state.get("runs_launched", 0))
@@ -239,11 +272,15 @@ def step_tpu(
             "exit_code": 0,
         }
 
-    # Enforce 18h interval ONLY after a successful (error-free) TPU session.
-    # Queue timeouts / cancellations (consecutive_errors > 0) may retry in the next off-peak probe slot.
+    # Enforce 18h interval ONLY after a successful COMPLETE TPU session.
+    # Queue drops (CANCEL_ACKNOWLEDGED) and ERROR retries may take the next off-peak probe slot.
+    prev_was_retry = (
+        int(new_state.get("consecutive_errors", 0)) > 0
+        or new_state.get("last_action") in ("tpu_queue_cancelled_will_retry", "tpu_retry_pending_error")
+    )
     if (
         not force_now
-        and int(new_state.get("consecutive_errors", 0)) == 0
+        and not prev_was_retry
         and last_launched is not None
         and min_interval_hours > 0
     ):
@@ -313,6 +350,8 @@ def apply_manual_action(
         new_state["all_done"] = False
         new_state["active"] = False
         new_state["runs_launched"] = 0
+        new_state["completed_sessions"] = 0
+        new_state["queue_cancels"] = 0
         new_state["consecutive_errors"] = 0
         new_state["last_launched_utc"] = None
         new_state["last_finished_utc"] = None
@@ -344,6 +383,8 @@ def write_step_summary(
         f"| All Done | `{state.get('all_done')}` |",
         f"| Active | `{state.get('active')}` |",
         f"| Runs Launched | `{state.get('runs_launched', 0)}` |",
+        f"| Completed Sessions | `{state.get('completed_sessions', 0)}` |",
+        f"| Queue Cancels | `{state.get('queue_cancels', 0)}` |",
         f"| Consecutive Errors | `{state.get('consecutive_errors', 0)}` |",
         f"| Paused | `{state.get('paused')}` (`{state.get('pause_reason') or '-'}`) |",
         f"| Last Launched UTC | `{state.get('last_launched_utc') or '-'}` |",

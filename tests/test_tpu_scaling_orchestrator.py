@@ -44,6 +44,8 @@ def _state(**overrides: Any) -> dict[str, Any]:
         "all_done": False,
         "active": False,
         "runs_launched": 0,
+        "completed_sessions": 0,
+        "queue_cancels": 0,
         "consecutive_errors": 0,
         "last_launched_utc": None,
         "last_finished_utc": None,
@@ -57,19 +59,22 @@ def _state(**overrides: Any) -> dict[str, Any]:
 
 def test_off_peak_hold_vs_launch_window() -> None:
     cfg = _cfg()
+    assert cfg["off_peak_utc_hours"] == [3, 4, 5, 6, 7, 8, 9]
+    assert cfg["job"]["max_runs"] == 60
+    assert cfg["job"]["max_completed_sessions"] == 10
     client = FakeKaggleClient(status="COMPLETE")
 
-    # Outside window (14:15 UTC = 21:15 UTC+7) -> hold
+    # Outside window (14:30 UTC = 21:30 UTC+7) -> hold
     r_hold = tpu.step_tpu(
-        _state(), cfg, client, now=datetime(2026, 12, 25, 14, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT
+        _state(), cfg, client, now=datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT
     )
     assert r_hold["launched"] is False
     assert "OFF_PEAK_HOLD" in r_hold["message"]
     assert client.pushed == []
 
-    # Inside window (04:15 UTC = 11:15 UTC+7) -> launch
+    # Inside window (03:30 UTC = 10:30 UTC+7) -> launch
     r_go = tpu.step_tpu(
-        _state(), cfg, client, now=datetime(2026, 12, 26, 4, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT
+        _state(), cfg, client, now=datetime(2026, 12, 26, 3, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT
     )
     assert r_go["launched"] is True
     assert r_go["state"]["active"] is True
@@ -112,30 +117,42 @@ def test_mutex_holds_running_and_queued() -> None:
         assert c.pushed == []
 
 
-def test_complete_respects_18h_cap_and_all_done_marker() -> None:
+def test_complete_respects_18h_cap_max_completed_and_all_done_marker() -> None:
     cfg = _cfg()
 
-    # Partial COMPLETE 2h later -> daily cap holds next launch
-    st_partial = _state(active=True, runs_launched=1, last_launched_utc="2026-12-26T04:15:00Z")
+    # Partial COMPLETE 5h later -> daily cap holds next launch
+    st_partial = _state(active=True, runs_launched=1, last_launched_utc="2026-12-26T03:30:00Z")
     c_partial = FakeKaggleClient(
         status="COMPLETE",
         logs="[EVOMRNA_V4_SCALING_PARTIAL] status=RESUME_NEXT_SESSION completed=2/4",
     )
     r_partial = tpu.step_tpu(
-        st_partial, cfg, c_partial, now=datetime(2026, 12, 26, 6, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT
+        st_partial, cfg, c_partial, now=datetime(2026, 12, 26, 8, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT
     )
     assert r_partial["launched"] is False
     assert r_partial["state"]["active"] is False
     assert r_partial["state"]["all_done"] is False
+    assert r_partial["state"]["completed_sessions"] == 1
     assert "DAILY_CAP" in r_partial["message"]
 
-    # After 24h -> launches run #2
+    # After 19h -> launches run #2
     c_next = FakeKaggleClient(status="COMPLETE")
     r_next = tpu.step_tpu(
-        r_partial["state"], cfg, c_next, now=datetime(2026, 12, 27, 4, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT
+        r_partial["state"], cfg, c_next, now=datetime(2026, 12, 27, 3, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT
     )
     assert r_next["launched"] is True
     assert r_next["state"]["runs_launched"] == 2
+
+    # Hitting max_completed_sessions pauses cleanly even when runs_launched < max_runs
+    st_cap = _state(active=True, runs_launched=10, completed_sessions=9, last_launched_utc="2026-12-30T03:30:00Z")
+    c_cap = FakeKaggleClient(status="COMPLETE", logs="[EVOMRNA_V4_SCALING_PARTIAL] completed=3/4")
+    r_cap = tpu.step_tpu(
+        st_cap, cfg, c_cap, now=datetime(2026, 12, 31, 3, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT
+    )
+    assert r_cap["launched"] is False
+    assert r_cap["state"]["completed_sessions"] == 10
+    assert r_cap["state"]["paused"] is True
+    assert r_cap["state"]["pause_reason"] == "max_completed_sessions_reached"
 
     # COMPLETE with DONE marker -> marks all_done=True and never launches again
     c_done = FakeKaggleClient(
@@ -143,40 +160,63 @@ def test_complete_respects_18h_cap_and_all_done_marker() -> None:
         logs="[EVOMRNA_V4_SCALING_ALL_DONE] status=DONE completed=4/4",
     )
     r_done = tpu.step_tpu(
-        r_next["state"], cfg, c_done, now=datetime(2026, 12, 27, 8, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT
+        r_next["state"], cfg, c_done, now=datetime(2026, 12, 27, 8, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT
     )
     assert r_done["launched"] is False
     assert r_done["state"]["all_done"] is True
+    assert r_done["state"]["completed_sessions"] == 2
     c_after = FakeKaggleClient(status="COMPLETE")
     r_after = tpu.step_tpu(
-        r_done["state"], cfg, c_after, now=datetime(2026, 12, 28, 4, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT
+        r_done["state"], cfg, c_after, now=datetime(2026, 12, 28, 3, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT
     )
     assert r_after["launched"] is False
     assert c_after.pushed == []
 
 
-def test_queue_timeout_retries_in_same_offpeak_window_then_pauses() -> None:
+def test_cancel_acknowledged_hunts_indefinitely_without_tripping_breaker() -> None:
     cfg = _cfg()
-    # Error #1 at 06:15 UTC (2h after 04:15 launch) -> immediately retries run #2
-    s0 = _state(active=True, runs_launched=1, last_launched_utc="2026-12-26T04:15:00Z")
-    c1 = FakeKaggleClient(status="CANCEL_ACKNOWLEDGED")
-    r1 = tpu.step_tpu(s0, cfg, c1, now=datetime(2026, 12, 26, 6, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT)
+    st = _state(active=True, runs_launched=1, last_launched_utc="2026-12-26T03:30:00Z")
+    times = [
+        datetime(2026, 12, 26, 8, 30, tzinfo=timezone.utc),  # 2nd probe same day (5h later)
+        datetime(2026, 12, 27, 3, 30, tzinfo=timezone.utc),
+        datetime(2026, 12, 27, 8, 30, tzinfo=timezone.utc),
+        datetime(2026, 12, 28, 3, 30, tzinfo=timezone.utc),
+        datetime(2026, 12, 28, 8, 30, tzinfo=timezone.utc),
+    ]
+    for idx, ts in enumerate(times, start=1):
+        c = FakeKaggleClient(status="CANCEL_ACKNOWLEDGED")
+        res = tpu.step_tpu(st, cfg, c, now=ts, repo_root=REPO_ROOT)
+        assert res["launched"] is True
+        assert res["state"]["queue_cancels"] == idx
+        assert res["state"]["consecutive_errors"] == 0
+        assert res["state"]["paused"] is False
+        st = res["state"]
+    assert st["runs_launched"] == 6
+
+
+def test_genuine_error_retries_in_same_offpeak_window_then_pauses() -> None:
+    cfg = _cfg()
+    # Error #1 at 08:30 UTC (5h after 03:30 launch) -> immediately retries run #2
+    s0 = _state(active=True, runs_launched=1, last_launched_utc="2026-12-26T03:30:00Z")
+    c1 = FakeKaggleClient(status="ERROR")
+    r1 = tpu.step_tpu(s0, cfg, c1, now=datetime(2026, 12, 26, 8, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT)
     assert r1["launched"] is True
     assert r1["state"]["consecutive_errors"] == 1
     assert r1["state"]["runs_launched"] == 2
 
-    # Error #2 at 08:15 UTC -> immediately retries run #3
+    # Error #2 next morning -> immediately retries run #3
     c2 = FakeKaggleClient(status="ERROR")
-    r2 = tpu.step_tpu(r1["state"], cfg, c2, now=datetime(2026, 12, 26, 8, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT)
+    r2 = tpu.step_tpu(r1["state"], cfg, c2, now=datetime(2026, 12, 27, 3, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT)
     assert r2["launched"] is True
     assert r2["state"]["consecutive_errors"] == 2
     assert r2["state"]["runs_launched"] == 3
 
     # Error #3 -> circuit breaker pauses
     c3 = FakeKaggleClient(status="ERROR")
-    r3 = tpu.step_tpu(r2["state"], cfg, c3, now=datetime(2026, 12, 27, 4, 15, tzinfo=timezone.utc), repo_root=REPO_ROOT)
+    r3 = tpu.step_tpu(r2["state"], cfg, c3, now=datetime(2026, 12, 27, 8, 30, tzinfo=timezone.utc), repo_root=REPO_ROOT)
     assert r3["launched"] is False
     assert r3["state"]["paused"] is True
+    assert r3["state"]["pause_reason"] == "tpu_scaling_error_x3"
     assert r3["state"]["consecutive_errors"] == 3
 
 
@@ -203,10 +243,18 @@ def test_manual_actions() -> None:
     s2, changed, _ = tpu.apply_manual_action(s1, "resume")
     assert changed is True and s2["paused"] is False and s2["consecutive_errors"] == 0
     s3, changed, _ = tpu.apply_manual_action(
-        _state(all_done=True, active=True, runs_launched=4, consecutive_errors=2, paused=True), "reset"
+        _state(all_done=True, active=True, runs_launched=4, completed_sessions=3, queue_cancels=5, consecutive_errors=2, paused=True),
+        "reset",
     )
     assert changed is True
-    assert s3["all_done"] is False and s3["active"] is False and s3["runs_launched"] == 0 and s3["paused"] is False
+    assert (
+        s3["all_done"] is False
+        and s3["active"] is False
+        and s3["runs_launched"] == 0
+        and s3["completed_sessions"] == 0
+        and s3["queue_cancels"] == 0
+        and s3["paused"] is False
+    )
 
 
 def test_tpu_kernel_metadata_and_notebook_ast() -> None:
