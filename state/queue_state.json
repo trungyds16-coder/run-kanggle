@@ -9,7 +9,7 @@
   },
   "lane_last_launched_utc": {
     "protein": "2026-12-25T13:03:03Z",
-    "mrna": "2026-12-25T13:40:48Z"
+    "mrna": "2026-12-25T13:49:51Z"
   },
   "lane_last_finished_utc": {
     "protein": null,
@@ -17,7 +17,7 @@
   },
   "last_launched_utc_by_job": {
     "nb_protein": "2026-12-25T13:03:03Z",
-    "nb02": "2026-12-25T13:40:48Z",
+    "nb02": "2026-12-25T13:49:51Z",
     "nb09": null
   },
   "runs_launched": {
@@ -40,7 +40,7 @@
     "protein": "",
     "mrna": ""
   },
-  "last_action": "launched_nb02_v7_9_pure_blastn_run_1",
+  "last_action": "launched_nb02_v7_9_pure_blastn_v5",
   "lane_last_launched_job": {
     "mrna": "nb02"
   }
