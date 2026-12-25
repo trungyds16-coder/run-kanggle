@@ -3,12 +3,12 @@
   "nb_protein_done": false,
   "nb02_completed": false,
   "nb09_done": false,
-  "active_job": null,
-  "last_launched_job": null,
-  "last_launched_utc": null,
+  "active_job": "nb_protein",
+  "last_launched_job": "nb_protein",
+  "last_launched_utc": "2026-12-25T13:03:03Z",
   "last_finished_utc": null,
   "runs_launched": {
-    "nb_protein": 0,
+    "nb_protein": 1,
     "nb02": 0,
     "nb09": 0
   },
@@ -19,5 +19,5 @@
   },
   "paused": false,
   "pause_reason": "",
-  "last_action": "initialized_3nb_pipeline_protein_first"
+  "last_action": "launched_nb_protein_run_1"
 }
