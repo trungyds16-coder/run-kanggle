@@ -20,6 +20,7 @@ on:
           - dry-run
           - pause
           - resume
+          - reset-protein
           - reset-nb02
           - reset-nb09
 

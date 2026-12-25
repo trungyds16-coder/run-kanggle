@@ -1,18 +1,23 @@
 {
-  "phase": "RUN_NB02",
+  "phase": "LOOP_PROTEIN",
+  "nb_protein_done": false,
   "nb02_completed": false,
   "nb09_done": false,
-  "active_job": "nb02",
-  "last_launched_job": "nb02",
-  "last_launched_utc": "2026-12-25T12:56:29Z",
-  "last_finished_utc": "2026-12-25T12:56:29Z",
-  "nb09_runs_launched": 0,
-  "nb02_runs_launched": 1,
+  "active_job": null,
+  "last_launched_job": null,
+  "last_launched_utc": null,
+  "last_finished_utc": null,
+  "runs_launched": {
+    "nb_protein": 0,
+    "nb02": 0,
+    "nb09": 0
+  },
   "consecutive_errors": {
-    "nb09": 0,
-    "nb02": 0
+    "nb_protein": 0,
+    "nb02": 0,
+    "nb09": 0
   },
   "paused": false,
   "pause_reason": "",
-  "last_action": "launched_nb02"
+  "last_action": "initialized_3nb_pipeline_protein_first"
 }

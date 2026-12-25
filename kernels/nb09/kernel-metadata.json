@@ -9,7 +9,9 @@
   "enable_tpu": false,
   "enable_internet": true,
   "keywords": [],
-  "dataset_sources": [],
+  "dataset_sources": [
+    "tlabtool/tlabtool-rclone-private-cfg"
+  ],
   "kernel_sources": [],
   "competition_sources": [],
   "model_sources": []

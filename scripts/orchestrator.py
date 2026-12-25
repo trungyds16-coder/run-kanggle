@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Strict sequential Kaggle scheduler for NB09 and NB02 on account tlabtool.
+"""Strict sequential Kaggle scheduler for nb_protein, nb02, and nb09 on tlabtool.
 
-Ensures the two managed notebooks never execute simultaneously by checking the
-live status of BOTH notebooks before making any state transition or launch.
+Ensures the three managed notebooks never execute simultaneously by checking the
+live status of ALL three notebooks before making any state transition or launch.
 """
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 TERMINAL_STATUSES = frozenset({"COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"})
-MANAGED_JOBS = ("nb09", "nb02")
+MANAGED_JOBS = ("nb_protein", "nb02", "nb09")
+MANUAL_ACTIONS = ("pause", "resume", "reset-protein", "reset-nb02", "reset-nb09")
 
 
 class KaggleClient(Protocol):
@@ -92,6 +93,14 @@ def normalize_status(raw: Any) -> str:
     return text or "UNKNOWN"
 
 
+def _ensure_state_maps(state: dict[str, Any]) -> None:
+    runs = state.setdefault("runs_launched", {})
+    errs = state.setdefault("consecutive_errors", {})
+    for name in MANAGED_JOBS:
+        runs.setdefault(name, 0)
+        errs.setdefault(name, 0)
+
+
 def _check_log_done(
     client: KaggleClient,
     slug: str,
@@ -113,7 +122,7 @@ def _cooldown_remaining_minutes(
     config: dict[str, Any],
     now: datetime,
 ) -> float:
-    cooldown_min = float(config.get("cooldown_minutes", 10))
+    cooldown_min = float(config.get("cooldown_minutes", 0))
     min_interval_min = float(config.get("min_launch_interval_minutes", 20))
     remaining = 0.0
 
@@ -130,6 +139,111 @@ def _cooldown_remaining_minutes(
     return max(0.0, remaining)
 
 
+def _job_max_runs(jobs: dict[str, Any], job_name: str, default: int) -> int:
+    return int(jobs[job_name].get("max_runs", default))
+
+
+def _record_error_and_maybe_pause(
+    new_state: dict[str, Any],
+    job_name: str,
+    job_status: str,
+    max_errors: int,
+    statuses: dict[str, str],
+) -> dict[str, Any]:
+    count = int(new_state["consecutive_errors"].get(job_name, 0)) + 1
+    new_state["consecutive_errors"][job_name] = count
+    new_state["last_action"] = f"{job_name}_failed_{job_status.lower()}_{count}"
+    msg = f"{job_name} ended with {job_status} (consecutive_errors={count}/{max_errors})."
+    if count >= max_errors:
+        new_state["paused"] = True
+        new_state["pause_reason"] = f"{job_name}_{job_status.lower()}_x{count}"
+        msg += f" Circuit breaker triggered: PAUSED ({new_state['pause_reason']})."
+    return {
+        "state": new_state,
+        "state_changed": True,
+        "launched": None,
+        "statuses": statuses,
+        "message": msg,
+        "exit_code": 0,
+    }
+
+
+def _try_launch_job(
+    job_name: str,
+    new_state: dict[str, Any],
+    config: dict[str, Any],
+    client: KaggleClient,
+    current_time: datetime,
+    now_iso: str,
+    statuses: dict[str, str],
+    dry_run: bool,
+    repo_root: Path | None,
+    state_changed: bool,
+    transition_notes: list[str],
+    default_max_runs: int,
+) -> dict[str, Any]:
+    jobs = config["jobs"]
+    runs_launched = int(new_state["runs_launched"].get(job_name, 0))
+    max_runs = _job_max_runs(jobs, job_name, default_max_runs)
+    if runs_launched >= max_runs:
+        new_state["paused"] = True
+        new_state["pause_reason"] = f"{job_name}_max_runs_reached"
+        new_state["last_action"] = f"paused_max_{job_name}_runs"
+        prefix = f"{'; '.join(transition_notes)}. " if transition_notes else ""
+        return {
+            "state": new_state,
+            "state_changed": True,
+            "launched": None,
+            "statuses": statuses,
+            "message": f"{prefix}PAUSED: {job_name} runs_launched={runs_launched} reached max_runs={max_runs}.",
+            "exit_code": 0,
+        }
+
+    rem = _cooldown_remaining_minutes(new_state, config, current_time)
+    if rem > 0:
+        prefix = "; ".join(transition_notes)
+        msg = (
+            f"{prefix}. Cooldown waiting {rem:.1f}m before launching {job_name}."
+            if prefix
+            else f"COOLDOWN: waiting {rem:.1f}m before launching {job_name}."
+        )
+        return {
+            "state": new_state,
+            "state_changed": state_changed,
+            "launched": None,
+            "statuses": statuses,
+            "message": msg,
+            "exit_code": 0,
+        }
+
+    raw_folder = jobs[job_name]["folder"]
+    folder = str((repo_root / raw_folder).resolve()) if repo_root is not None else raw_folder
+    if not dry_run:
+        client.push_kernel(folder)
+
+    new_runs = runs_launched + 1
+    new_state["active_job"] = job_name
+    new_state["last_launched_job"] = job_name
+    new_state["last_launched_utc"] = now_iso
+    new_state["runs_launched"][job_name] = new_runs
+    new_state["last_action"] = (
+        f"launched_{job_name}_run_{new_runs}"
+        if not dry_run
+        else f"dry_run_would_launch_{job_name}_run_{new_runs}"
+    )
+    action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
+    launch_msg = f"{action_verb} {job_name} ({jobs[job_name]['slug']}) run #{new_runs}."
+    msg = f"{'; '.join(transition_notes)}. {launch_msg}" if transition_notes else launch_msg
+    return {
+        "state": new_state,
+        "state_changed": True,
+        "launched": None if dry_run else job_name,
+        "statuses": statuses,
+        "message": msg,
+        "exit_code": 0,
+    }
+
+
 def step(
     state: dict[str, Any],
     config: dict[str, Any],
@@ -138,23 +252,14 @@ def step(
     dry_run: bool = False,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run a single deterministic scheduler tick.
-
-    Returns a result dict with:
-      - state: possibly updated state copy
-      - state_changed: bool
-      - launched: job name or None
-      - statuses: dict[str, str]
-      - message: concise summary
-      - exit_code: 0 on success, non-zero on API failure
-    """
+    """Run a single deterministic scheduler tick across nb_protein -> nb02 -> nb09."""
     current_time = now or utc_now()
     now_iso = format_utc(current_time)
     new_state = copy.deepcopy(state)
-    new_state.setdefault("consecutive_errors", {"nb09": 0, "nb02": 0})
+    _ensure_state_maps(new_state)
     jobs = config["jobs"]
 
-    # 1. Hard Mutual-Exclusion Lock: always query BOTH managed notebooks first.
+    # 1. Hard 3-Way Mutual-Exclusion Lock: always query ALL managed notebooks first.
     statuses: dict[str, str] = {}
     for job_name in MANAGED_JOBS:
         slug = jobs[job_name]["slug"]
@@ -229,7 +334,7 @@ def step(
             "exit_code": 0,
         }
 
-    phase = new_state.get("phase", "WAIT_INITIAL_NB09")
+    phase = new_state.get("phase", "LOOP_PROTEIN")
     if phase == "ALL_DONE":
         msg = f"ALL_DONE. Statuses={statuses}. No further runs scheduled."
         return {
@@ -241,48 +346,62 @@ def step(
             "exit_code": 0,
         }
 
-    max_errors = int(config.get("max_consecutive_errors", 2))
-    max_nb09_runs = int(config.get("max_nb09_runs", 20))
-
-    # Helper to resolve folder path safely.
-    def _folder_path(job_name: str) -> str:
-        raw_folder = jobs[job_name]["folder"]
-        if repo_root is not None:
-            return str((repo_root / raw_folder).resolve())
-        return raw_folder
-
-    # 4. State machine transitions (direct handoff allowed when cooldown_minutes == 0).
+    max_errors = int(config.get("max_consecutive_errors", 1))
     state_changed = False
     transition_notes: list[str] = []
 
-    if phase == "WAIT_INITIAL_NB09":
-        nb09_status = statuses["nb09"]
-        new_state["last_finished_utc"] = now_iso
-        new_state["active_job"] = None
-        active_job = None
-        note = f"status={nb09_status}"
-        if nb09_status == "COMPLETE":
-            is_done, log_note = _check_log_done(
-                client,
-                jobs["nb09"]["slug"],
-                jobs["nb09"].get("done_log_regex"),
-            )
-            if is_done:
-                new_state["nb09_done"] = True
-            note = f"{note}, {log_note}"
-        new_state["phase"] = "RUN_NB02"
-        phase = "RUN_NB02"
-        new_state["last_action"] = "initial_nb09_finished_queued_nb02"
-        state_changed = True
-        transition_notes.append(f"WAIT_INITIAL_NB09 -> RUN_NB02 ({note})")
-
-    if phase == "RUN_NB02":
-        if active_job == "nb02":
-            nb02_status = statuses["nb02"]
+    # 4. State machine transitions (direct handoff allowed when cooldown_minutes == 0).
+    if phase == "LOOP_PROTEIN":
+        if active_job == "nb_protein":
+            st_prot = statuses["nb_protein"]
             new_state["last_finished_utc"] = now_iso
             new_state["active_job"] = None
             active_job = None
-            if nb02_status == "COMPLETE":
+            if st_prot == "COMPLETE":
+                new_state["consecutive_errors"]["nb_protein"] = 0
+                is_done, log_note = _check_log_done(
+                    client,
+                    jobs["nb_protein"]["slug"],
+                    jobs["nb_protein"].get("done_log_regex"),
+                )
+                state_changed = True
+                if is_done:
+                    new_state["nb_protein_done"] = True
+                    new_state["phase"] = "RUN_NB02" if not new_state.get("nb02_completed") else ("ALL_DONE" if new_state.get("nb09_done") else "LOOP_NB09")
+                    phase = new_state["phase"]
+                    new_state["last_action"] = f"nb_protein_done_to_{phase.lower()}"
+                    transition_notes.append(f"LOOP_PROTEIN -> {phase} (nb_protein COMPLETE, {log_note})")
+                    if phase == "ALL_DONE":
+                        return {
+                            "state": new_state,
+                            "state_changed": True,
+                            "launched": None,
+                            "statuses": statuses,
+                            "message": "; ".join(transition_notes),
+                            "exit_code": 0,
+                        }
+                else:
+                    new_state["last_action"] = "nb_protein_chunk_complete"
+                    transition_notes.append(f"nb_protein chunk COMPLETE ({log_note})")
+            else:
+                return _record_error_and_maybe_pause(
+                    new_state, "nb_protein", st_prot, max_errors, statuses
+                )
+
+        if phase == "LOOP_PROTEIN":
+            return _try_launch_job(
+                "nb_protein", new_state, config, client, current_time, now_iso,
+                statuses, dry_run, repo_root, state_changed, transition_notes,
+                default_max_runs=30,
+            )
+
+    if phase == "RUN_NB02":
+        if active_job == "nb02":
+            st_nb02 = statuses["nb02"]
+            new_state["last_finished_utc"] = now_iso
+            new_state["active_job"] = None
+            active_job = None
+            if st_nb02 == "COMPLETE":
                 new_state["nb02_completed"] = True
                 new_state["consecutive_errors"]["nb02"] = 0
                 state_changed = True
@@ -302,68 +421,24 @@ def step(
                 new_state["last_action"] = "nb02_complete_queued_nb09"
                 transition_notes.append("RUN_NB02 -> LOOP_NB09 (nb02 COMPLETE)")
             else:
-                count = int(new_state["consecutive_errors"].get("nb02", 0)) + 1
-                new_state["consecutive_errors"]["nb02"] = count
-                new_state["last_action"] = f"nb02_failed_{nb02_status.lower()}_{count}"
-                msg = f"NB02 ended with {nb02_status} (consecutive_errors={count}/{max_errors})."
-                if count >= max_errors:
-                    new_state["paused"] = True
-                    new_state["pause_reason"] = f"nb02_{nb02_status.lower()}_x{count}"
-                    msg += f" Circuit breaker triggered: PAUSED ({new_state['pause_reason']})."
-                return {
-                    "state": new_state,
-                    "state_changed": True,
-                    "launched": None,
-                    "statuses": statuses,
-                    "message": msg,
-                    "exit_code": 0,
-                }
+                return _record_error_and_maybe_pause(
+                    new_state, "nb02", st_nb02, max_errors, statuses
+                )
 
         if phase == "RUN_NB02":
-            rem = _cooldown_remaining_minutes(new_state, config, current_time)
-            if rem > 0:
-                prefix = "; ".join(transition_notes)
-                msg = (
-                    f"{prefix}. Cooldown waiting {rem:.1f}m before launching nb02."
-                    if prefix
-                    else f"COOLDOWN: waiting {rem:.1f}m before launching nb02."
-                )
-                return {
-                    "state": new_state,
-                    "state_changed": state_changed,
-                    "launched": None,
-                    "statuses": statuses,
-                    "message": msg,
-                    "exit_code": 0,
-                }
-
-            folder = _folder_path("nb02")
-            if not dry_run:
-                client.push_kernel(folder)
-            new_state["active_job"] = "nb02"
-            new_state["last_launched_job"] = "nb02"
-            new_state["last_launched_utc"] = now_iso
-            new_state["nb02_runs_launched"] = int(new_state.get("nb02_runs_launched", 0)) + 1
-            new_state["last_action"] = "launched_nb02" if not dry_run else "dry_run_would_launch_nb02"
-            action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
-            launch_msg = f"{action_verb} nb02 ({jobs['nb02']['slug']}) run #{new_state['nb02_runs_launched']}."
-            msg = f"{'; '.join(transition_notes)}. {launch_msg}" if transition_notes else launch_msg
-            return {
-                "state": new_state,
-                "state_changed": True,
-                "launched": None if dry_run else "nb02",
-                "statuses": statuses,
-                "message": msg,
-                "exit_code": 0,
-            }
+            return _try_launch_job(
+                "nb02", new_state, config, client, current_time, now_iso,
+                statuses, dry_run, repo_root, state_changed, transition_notes,
+                default_max_runs=2,
+            )
 
     if phase == "LOOP_NB09":
         if active_job == "nb09":
-            nb09_status = statuses["nb09"]
+            st_nb09 = statuses["nb09"]
             new_state["last_finished_utc"] = now_iso
             new_state["active_job"] = None
             active_job = None
-            if nb09_status == "COMPLETE":
+            if st_nb09 == "COMPLETE":
                 new_state["consecutive_errors"]["nb09"] = 0
                 is_done, log_note = _check_log_done(
                     client,
@@ -383,82 +458,18 @@ def step(
                         "message": f"LOOP_NB09 -> ALL_DONE (nb09 COMPLETE, {log_note}).",
                         "exit_code": 0,
                     }
-                new_state["last_action"] = "nb09_chunk_complete_waiting_cooldown"
-                transition_notes.append(f"NB09 chunk COMPLETE ({log_note})")
+                new_state["last_action"] = "nb09_chunk_complete"
+                transition_notes.append(f"nb09 chunk COMPLETE ({log_note})")
             else:
-                count = int(new_state["consecutive_errors"].get("nb09", 0)) + 1
-                new_state["consecutive_errors"]["nb09"] = count
-                new_state["last_action"] = f"nb09_failed_{nb09_status.lower()}_{count}"
-                msg = f"NB09 ended with {nb09_status} (consecutive_errors={count}/{max_errors})."
-                if count >= max_errors:
-                    new_state["paused"] = True
-                    new_state["pause_reason"] = f"nb09_{nb09_status.lower()}_x{count}"
-                    msg += f" Circuit breaker triggered: PAUSED ({new_state['pause_reason']})."
-                return {
-                    "state": new_state,
-                    "state_changed": True,
-                    "launched": None,
-                    "statuses": statuses,
-                    "message": msg,
-                    "exit_code": 0,
-                }
+                return _record_error_and_maybe_pause(
+                    new_state, "nb09", st_nb09, max_errors, statuses
+                )
 
-        runs_launched = int(new_state.get("nb09_runs_launched", 0))
-        if runs_launched >= max_nb09_runs:
-            new_state["paused"] = True
-            new_state["pause_reason"] = "nb09_max_runs_reached"
-            new_state["last_action"] = "paused_max_nb09_runs"
-            prefix = f"{'; '.join(transition_notes)}. " if transition_notes else ""
-            return {
-                "state": new_state,
-                "state_changed": True,
-                "launched": None,
-                "statuses": statuses,
-                "message": f"{prefix}PAUSED: nb09_runs_launched={runs_launched} reached max_nb09_runs={max_nb09_runs}.",
-                "exit_code": 0,
-            }
-
-        rem = _cooldown_remaining_minutes(new_state, config, current_time)
-        if rem > 0:
-            prefix = "; ".join(transition_notes)
-            msg = (
-                f"{prefix}. Cooldown waiting {rem:.1f}m before launching nb09."
-                if prefix
-                else f"COOLDOWN: waiting {rem:.1f}m before launching nb09."
-            )
-            return {
-                "state": new_state,
-                "state_changed": state_changed,
-                "launched": None,
-                "statuses": statuses,
-                "message": msg,
-                "exit_code": 0,
-            }
-
-        folder = _folder_path("nb09")
-        if not dry_run:
-            client.push_kernel(folder)
-        new_runs = runs_launched + 1
-        new_state["active_job"] = "nb09"
-        new_state["last_launched_job"] = "nb09"
-        new_state["last_launched_utc"] = now_iso
-        new_state["nb09_runs_launched"] = new_runs
-        new_state["last_action"] = (
-            f"launched_nb09_run_{new_runs}"
-            if not dry_run
-            else f"dry_run_would_launch_nb09_run_{new_runs}"
+        return _try_launch_job(
+            "nb09", new_state, config, client, current_time, now_iso,
+            statuses, dry_run, repo_root, state_changed, transition_notes,
+            default_max_runs=90,
         )
-        action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
-        launch_msg = f"{action_verb} nb09 ({jobs['nb09']['slug']}) run #{new_runs}."
-        msg = f"{'; '.join(transition_notes)}. {launch_msg}" if transition_notes else launch_msg
-        return {
-            "state": new_state,
-            "state_changed": True,
-            "launched": None if dry_run else "nb09",
-            "statuses": statuses,
-            "message": msg,
-            "exit_code": 0,
-        }
 
     # Unknown phase: fail closed.
     new_state["paused"] = True
@@ -478,7 +489,7 @@ def apply_manual_action(
     action: str,
 ) -> tuple[dict[str, Any], bool, str]:
     new_state = copy.deepcopy(state)
-    new_state.setdefault("consecutive_errors", {"nb09": 0, "nb02": 0})
+    _ensure_state_maps(new_state)
 
     if action == "pause":
         if new_state.get("paused") and new_state.get("pause_reason") == "manual":
@@ -491,9 +502,19 @@ def apply_manual_action(
     if action == "resume":
         new_state["paused"] = False
         new_state["pause_reason"] = ""
-        new_state["consecutive_errors"] = {"nb09": 0, "nb02": 0}
+        new_state["consecutive_errors"] = {name: 0 for name in MANAGED_JOBS}
         new_state["last_action"] = "manual_resume"
         return new_state, True, "Scheduler resumed and consecutive error counters reset."
+
+    if action == "reset-protein":
+        new_state["phase"] = "LOOP_PROTEIN"
+        new_state["nb_protein_done"] = False
+        new_state["active_job"] = None
+        new_state["paused"] = False
+        new_state["pause_reason"] = ""
+        new_state["consecutive_errors"]["nb_protein"] = 0
+        new_state["last_action"] = "manual_reset_protein"
+        return new_state, True, "Reset state to LOOP_PROTEIN (respecting mutex and min launch interval)."
 
     if action == "reset-nb02":
         new_state["phase"] = "RUN_NB02"
@@ -503,7 +524,7 @@ def apply_manual_action(
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb02"] = 0
         new_state["last_action"] = "manual_reset_nb02"
-        return new_state, True, "Reset state to RUN_NB02 (respecting mutex and cooldown)."
+        return new_state, True, "Reset state to RUN_NB02 (respecting mutex and min launch interval)."
 
     if action == "reset-nb09":
         new_state["phase"] = "LOOP_NB09"
@@ -513,7 +534,7 @@ def apply_manual_action(
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb09"] = 0
         new_state["last_action"] = "manual_reset_nb09"
-        return new_state, True, "Reset state to LOOP_NB09 (respecting mutex and cooldown)."
+        return new_state, True, "Reset state to LOOP_NB09 (respecting mutex and min launch interval)."
 
     raise ValueError(f"Unsupported manual action: {action}")
 
@@ -528,6 +549,7 @@ def write_step_summary(
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
+    runs = state.get("runs_launched", {})
     lines = [
         "### Kaggle Sequential Scheduler Summary",
         "",
@@ -536,10 +558,9 @@ def write_step_summary(
         f"| Action | `{action}` |",
         f"| Phase | `{state.get('phase')}` |",
         f"| Active Job | `{state.get('active_job')}` |",
-        f"| NB09 Status | `{statuses.get('nb09', 'N/A')}` |",
-        f"| NB02 Status | `{statuses.get('nb02', 'N/A')}` |",
-        f"| NB09 Done | `{state.get('nb09_done')}` |",
-        f"| NB02 Completed | `{state.get('nb02_completed')}` |",
+        f"| `nb_protein` | `{statuses.get('nb_protein', 'N/A')}` (runs={runs.get('nb_protein', 0)}, done={state.get('nb_protein_done')}) |",
+        f"| `nb02` | `{statuses.get('nb02', 'N/A')}` (runs={runs.get('nb02', 0)}, completed={state.get('nb02_completed')}) |",
+        f"| `nb09` | `{statuses.get('nb09', 'N/A')}` (runs={runs.get('nb09', 0)}, done={state.get('nb09_done')}) |",
         f"| Paused | `{state.get('paused')}` (`{state.get('pause_reason') or '-'}`) |",
         f"| State Changed | `{state_changed}` |",
         f"| Message | {message} |",
@@ -560,14 +581,14 @@ def save_json(path: Path, payload: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Strict sequential Kaggle notebook scheduler for NB09 and NB02."
+        description="Strict sequential Kaggle notebook scheduler for nb_protein, nb02, and nb09."
     )
     parser.add_argument("--config", default="config/schedule.json", help="Path to schedule config JSON.")
     parser.add_argument("--state", default="state/queue_state.json", help="Path to queue state JSON.")
     parser.add_argument(
         "--action",
         default="tick",
-        choices=("tick", "dry-run", "pause", "resume", "reset-nb02", "reset-nb09"),
+        choices=("tick", "dry-run", *MANUAL_ACTIONS),
         help="Action to perform.",
     )
     args = parser.parse_args(argv)
@@ -583,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     config = load_json(config_path)
     state = load_json(state_path)
 
-    if args.action in ("pause", "resume", "reset-nb02", "reset-nb09"):
+    if args.action in MANUAL_ACTIONS:
         new_state, changed, message = apply_manual_action(state, args.action)
         if changed:
             save_json(state_path, new_state)
