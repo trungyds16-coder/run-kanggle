@@ -84,23 +84,24 @@ def make_config() -> dict:
 
 def make_state(**overrides) -> dict:
     base = {
-        "phase": "DAILY_SEQUENCE",
+        "phase": "PARALLEL_LANES",
         "nb_protein_done": False,
         "nb02_completed": False,
         "nb09_done": False,
-        "active_job": None,
-        "last_launched_job": None,
-        "last_launched_utc": None,
+        "active_jobs": {"protein": None, "mrna": None},
+        "lane_last_launched_utc": {"protein": None, "mrna": None},
+        "lane_last_finished_utc": {"protein": None, "mrna": None},
         "last_launched_utc_by_job": {
             "nb_protein": None,
             "nb02": None,
             "nb09": None,
         },
-        "last_finished_utc": None,
         "runs_launched": {"nb_protein": 0, "nb02": 0, "nb09": 0},
         "consecutive_errors": {"nb_protein": 0, "nb02": 0, "nb09": 0},
         "paused": False,
         "pause_reason": "",
+        "lane_paused": {"protein": False, "mrna": False},
+        "lane_pause_reason": {"protein": "", "mrna": ""},
         "last_action": "init",
     }
     base.update(overrides)
@@ -117,32 +118,59 @@ def test_normalize_status_variants() -> None:
     assert orchestrator.normalize_status(None) == "UNKNOWN"
 
 
-@pytest.mark.parametrize("busy_slug", [PROT_SLUG, NB02_SLUG, NB09_SLUG])
+def test_lanes_run_independently_protein_running_allows_nb02_launch() -> None:
+    cfg = make_config()
+    st = make_state(
+        active_jobs={"protein": "nb_protein", "mrna": None},
+        lane_last_launched_utc={"protein": "2026-12-25T11:00:00Z", "mrna": None},
+        last_launched_utc_by_job={"nb_protein": "2026-12-25T11:00:00Z", "nb02": None, "nb09": None},
+        runs_launched={"nb_protein": 1, "nb02": 0, "nb09": 0},
+    )
+    client = FakeKaggleClient(
+        {
+            PROT_SLUG: "KernelWorkerStatus.RUNNING",
+            NB02_SLUG: "KernelWorkerStatus.ERROR",
+            NB09_SLUG: "KernelWorkerStatus.CANCEL_ACKNOWLEDGED",
+        }
+    )
+
+    res = orchestrator.step(st, cfg, client, now=T0, repo_root=REPO_ROOT)
+    assert res["exit_code"] == 0
+    assert res["launched"] == ["nb02"]
+    assert res["state"]["active_jobs"] == {"protein": "nb_protein", "mrna": "nb02"}
+    assert "protein] MUTEX HOLD" in res["message"]
+    assert len(client.pushed) == 1
+    assert client.pushed[0].endswith(str(Path("kernels/nb02")))
+
+
+@pytest.mark.parametrize("busy_slug", [NB02_SLUG, NB09_SLUG])
 @pytest.mark.parametrize("active_status", ["RUNNING", "QUEUED", "NEW", "CANCEL_REQUESTED", "UNKNOWN"])
-def test_3way_mutex_holds_when_any_managed_job_non_terminal(busy_slug: str, active_status: str) -> None:
+def test_mrna_2way_mutex_holds_but_protein_still_runs(busy_slug: str, active_status: str) -> None:
     cfg = make_config()
     st = make_state()
     statuses = {PROT_SLUG: "COMPLETE", NB02_SLUG: "COMPLETE", NB09_SLUG: "COMPLETE"}
     statuses[busy_slug] = f"KernelWorkerStatus.{active_status}"
     client = FakeKaggleClient(statuses)
 
-    res = orchestrator.step(st, cfg, client, now=T0)
+    res = orchestrator.step(st, cfg, client, now=T0, repo_root=REPO_ROOT)
     assert res["exit_code"] == 0
-    assert res["launched"] is None
-    assert res["state_changed"] is False
-    assert client.pushed == []
+    assert res["launched"] == ["nb_protein"]
+    assert res["state"]["active_jobs"]["mrna"] is None
+    assert "mrna] MUTEX HOLD" in res["message"]
+    assert len(client.pushed) == 1
+    assert client.pushed[0].endswith(str(Path("kernels/nb_protein")))
 
 
-def test_fail_closed_on_status_api_error() -> None:
+def test_both_lanes_launch_on_same_tick_when_idle() -> None:
     cfg = make_config()
     st = make_state()
-    client = FakeKaggleClient(status_errors={NB09_SLUG: RuntimeError("503 Service Unavailable")})
+    client = FakeKaggleClient()
 
-    res = orchestrator.step(st, cfg, client, now=T0)
-    assert res["exit_code"] != 0
-    assert res["launched"] is None
-    assert res["state_changed"] is False
-    assert client.pushed == []
+    res = orchestrator.step(st, cfg, client, now=T0, repo_root=REPO_ROOT)
+    assert res["exit_code"] == 0
+    assert res["launched"] == ["nb_protein", "nb02"]
+    assert res["state"]["active_jobs"] == {"protein": "nb_protein", "mrna": "nb02"}
+    assert len(client.pushed) == 2
 
 
 @pytest.mark.parametrize(
@@ -152,205 +180,169 @@ def test_fail_closed_on_status_api_error() -> None:
         "[COMPLETE | completed] Mới=42 | Uploaded=42 | Còn=0",
     ],
 )
-def test_full_alternating_daily_sequence_and_nb09_once_per_day_cap(done_log: str) -> None:
+def test_full_2lane_lifecycle_with_nb09_strict_once_per_day_cap(done_log: str) -> None:
     cfg = make_config()
     st = make_state()
-
-    # T0: Launch nb_protein #1 (Track 1).
     c_soft = FakeKaggleClient(
         logs={
             PROT_SLUG: "[COMPLETE | soft_stop_11h_resume_next_session] Còn=1000",
             NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=5000",
         }
     )
+
+    # T0: Launch nb_protein #1 AND nb02 #1.
     r1 = orchestrator.step(st, cfg, c_soft, now=T0, repo_root=REPO_ROOT)
-    assert r1["launched"] == "nb_protein"
-    assert r1["state"]["runs_launched"]["nb_protein"] == 1
-    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb_protein")))
+    assert r1["launched"] == ["nb_protein", "nb02"]
 
-    # T0+12h: nb_protein #1 soft-stop -> Track 2 launches nb02 (NEVER nb09 before nb02!).
+    # T0+12h: nb_protein #1 soft-stop -> relaunch #2; nb02 COMPLETE -> launch nb09 #1 (AFTER nb02!).
     r2 = orchestrator.step(r1["state"], cfg, c_soft, now=T0 + timedelta(hours=12), repo_root=REPO_ROOT)
-    assert r2["launched"] == "nb02"
-    assert r2["state"]["nb02_completed"] is False
-    assert r2["state"]["runs_launched"]["nb02"] == 1
-    assert r2["state"]["runs_launched"]["nb09"] == 0
-    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb02")))
+    assert r2["launched"] == ["nb_protein", "nb09"]
+    assert r2["state"]["nb02_completed"] is True
+    assert r2["state"]["runs_launched"] == {"nb_protein": 2, "nb02": 1, "nb09": 1}
 
-    # T0+24h: nb02 COMPLETE -> Track 1 launches nb_protein #2.
+    # T0+24h: nb_protein #2 soft-stop -> relaunch #3 (2x/day OK);
+    #         nb09 #1 soft-stop only 12h after launch (< 20h) -> DAILY_CAP hold (NEVER 2x/day!).
     r3 = orchestrator.step(r2["state"], cfg, c_soft, now=T0 + timedelta(hours=24), repo_root=REPO_ROOT)
-    assert r3["launched"] == "nb_protein"
-    assert r3["state"]["nb02_completed"] is True
-    assert r3["state"]["runs_launched"]["nb_protein"] == 2
-    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb_protein")))
+    assert r3["launched"] == ["nb_protein"]
+    assert r3["state"]["active_jobs"]["mrna"] is None
+    assert r3["state"]["runs_launched"]["nb09"] == 1
+    assert "mrna] nb09 chunk COMPLETE" in r3["message"]
+    assert "DAILY_CAP: nb09" in r3["message"]
 
-    # T0+36h: nb_protein #2 soft-stop -> Track 2 launches nb09 #1 (strictly AFTER nb02!).
-    r4 = orchestrator.step(r3["state"], cfg, c_soft, now=T0 + timedelta(hours=36), repo_root=REPO_ROOT)
-    assert r4["launched"] == "nb09"
-    assert r4["state"]["runs_launched"]["nb09"] == 1
-    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb09")))
-
-    # T0+48h: nb09 #1 soft-stop -> Track 1 launches nb_protein #3.
-    r5 = orchestrator.step(r4["state"], cfg, c_soft, now=T0 + timedelta(hours=48), repo_root=REPO_ROOT)
-    assert r5["launched"] == "nb_protein"
-    assert r5["state"]["runs_launched"]["nb_protein"] == 3
-    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb_protein")))
-
-    # T0+60h: nb_protein #3 DONE -> nb_protein_done=True -> launches nb09 #2 (24h after nb09 #1 >= 20h).
+    # T0+36h: nb_protein #3 DONE; nb09 #1 launched 24h ago (>= 20h) -> launch nb09 #2!
     c_prot_done = FakeKaggleClient(
         logs={
             PROT_SLUG: done_log,
             NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=4000",
         }
     )
-    r6 = orchestrator.step(r5["state"], cfg, c_prot_done, now=T0 + timedelta(hours=60), repo_root=REPO_ROOT)
-    assert r6["launched"] == "nb09"
-    assert r6["state"]["nb_protein_done"] is True
-    assert r6["state"]["runs_launched"]["nb09"] == 2
-    assert c_prot_done.pushed[-1].endswith(str(Path("kernels/nb09")))
+    r4 = orchestrator.step(r3["state"], cfg, c_prot_done, now=T0 + timedelta(hours=36), repo_root=REPO_ROOT)
+    assert r4["launched"] == ["nb09"]
+    assert r4["state"]["nb_protein_done"] is True
+    assert r4["state"]["runs_launched"]["nb09"] == 2
 
-    # T0+72h: nb09 #2 soft-stop only 12h after launch (< 20h cap) -> DAILY_CAP hold (NEVER 2x/day!).
-    c_cap = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=3000"})
-    r7 = orchestrator.step(r6["state"], cfg, c_cap, now=T0 + timedelta(hours=72), repo_root=REPO_ROOT)
-    assert r7["exit_code"] == 0
-    assert r7["launched"] is None
-    assert r7["state"]["active_job"] is None
-    assert r7["state"]["runs_launched"]["nb09"] == 2
-    assert "DAILY_CAP: nb09" in r7["message"]
-    assert c_cap.pushed == []
-
-    # T0+84h: 24h after nb09 #2 launched (>= 20h) -> launches nb09 #3.
-    r8 = orchestrator.step(r7["state"], cfg, c_cap, now=T0 + timedelta(hours=84), repo_root=REPO_ROOT)
-    assert r8["launched"] == "nb09"
-    assert r8["state"]["runs_launched"]["nb09"] == 3
-    assert c_cap.pushed[-1].endswith(str(Path("kernels/nb09")))
-
-    # T0+96h: nb09 #3 DONE -> ALL_DONE, zero push.
-    c_all_done = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=DONE | staged=12000"})
-    r9 = orchestrator.step(r8["state"], cfg, c_all_done, now=T0 + timedelta(hours=96), repo_root=REPO_ROOT)
-    assert r9["state"]["phase"] == "ALL_DONE"
-    assert r9["state"]["nb09_done"] is True
-    assert r9["launched"] is None
-    assert c_all_done.pushed == []
+    # T0+48h: nb09 #2 DONE -> ALL_DONE!
+    c_nb09_done = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=DONE | staged=12000"})
+    r5 = orchestrator.step(r4["state"], cfg, c_nb09_done, now=T0 + timedelta(hours=48), repo_root=REPO_ROOT)
+    assert r5["state"]["phase"] == "ALL_DONE"
+    assert r5["state"]["nb09_done"] is True
+    assert r5["launched"] == []
 
 
-@pytest.mark.parametrize(
-    "job_name,err_status",
-    [
-        ("nb_protein", "ERROR"),
-        ("nb02", "CANCEL_ACKNOWLEDGED"),
-        ("nb09", "ERROR"),
-    ],
-)
-def test_immediate_pause_on_first_error_for_all_3_jobs(job_name: str, err_status: str) -> None:
+def test_per_lane_fail_closed_and_circuit_breaker_isolation() -> None:
     cfg = make_config()
-    st = make_state(
-        active_job=job_name,
-        last_launched_job=job_name,
-        last_launched_utc="2026-12-25T11:00:00Z",
+
+    # API error on nb09 fails closed ONLY for mrna lane; protein lane still runs.
+    st_clean = make_state()
+    c_api_err = FakeKaggleClient(status_errors={NB09_SLUG: RuntimeError("503 Unavailable")})
+    r_api = orchestrator.step(st_clean, cfg, c_api_err, now=T0, repo_root=REPO_ROOT)
+    assert r_api["exit_code"] == 2
+    assert r_api["launched"] == ["nb_protein"]
+    assert "mrna] FAIL-CLOSED" in r_api["message"]
+
+    # Runtime error on nb_protein pauses ONLY protein lane; mrna lane still launches nb02.
+    st_prot_err = make_state(
+        active_jobs={"protein": "nb_protein", "mrna": None},
+        lane_last_launched_utc={"protein": "2026-12-25T11:00:00Z", "mrna": None},
     )
-    statuses = {PROT_SLUG: "COMPLETE", NB02_SLUG: "COMPLETE", NB09_SLUG: "COMPLETE"}
-    statuses[cfg["jobs"][job_name]["slug"]] = err_status
-    client = FakeKaggleClient(statuses)
+    c_prot_err = FakeKaggleClient({PROT_SLUG: "ERROR", NB02_SLUG: "COMPLETE", NB09_SLUG: "COMPLETE"})
+    r_pe = orchestrator.step(st_prot_err, cfg, c_prot_err, now=T0, repo_root=REPO_ROOT)
+    assert r_pe["exit_code"] == 0
+    assert r_pe["state"]["lane_paused"] == {"protein": True, "mrna": False}
+    assert r_pe["state"]["lane_pause_reason"]["protein"] == "nb_protein_error_x1"
+    assert r_pe["launched"] == ["nb02"]
 
-    res = orchestrator.step(st, cfg, client, now=T0)
-    assert res["exit_code"] == 0
-    assert res["launched"] is None
-    assert res["state"]["paused"] is True
-    assert res["state"]["pause_reason"] == f"{job_name}_{err_status.lower()}_x1"
-    assert client.pushed == []
+    # Runtime error on nb02 pauses ONLY mrna lane; protein lane still launches nb_protein.
+    st_mrna_err = make_state(
+        active_jobs={"protein": None, "mrna": "nb02"},
+        lane_last_launched_utc={"protein": None, "mrna": "2026-12-25T11:00:00Z"},
+    )
+    c_mrna_err = FakeKaggleClient({PROT_SLUG: "COMPLETE", NB02_SLUG: "CANCEL_ACKNOWLEDGED", NB09_SLUG: "COMPLETE"})
+    r_me = orchestrator.step(st_mrna_err, cfg, c_mrna_err, now=T0, repo_root=REPO_ROOT)
+    assert r_me["exit_code"] == 0
+    assert r_me["state"]["lane_paused"] == {"protein": False, "mrna": True}
+    assert r_me["state"]["lane_pause_reason"]["mrna"] == "nb02_cancel_acknowledged_x1"
+    assert r_me["launched"] == ["nb_protein"]
 
 
-def test_max_runs_caps_for_protein_and_nb09() -> None:
+def test_max_runs_caps_grace_cooldown_dry_run_and_manual_actions() -> None:
     cfg = make_config()
     client = FakeKaggleClient()
 
-    st_prot = make_state(
+    # Max runs cap pauses only that lane.
+    st_cap = make_state(
+        runs_launched={"nb_protein": 30, "nb02": 1, "nb09": 90},
         nb02_completed=True,
-        nb09_done=True,
-        runs_launched={"nb_protein": 30, "nb02": 1, "nb09": 10},
     )
-    r1 = orchestrator.step(st_prot, cfg, client, now=T0)
-    assert r1["launched"] is None
-    assert r1["state"]["paused"] is True
-    assert r1["state"]["pause_reason"] == "nb_protein_max_runs_reached"
+    rc = orchestrator.step(st_cap, cfg, client, now=T0)
+    assert rc["launched"] == []
+    assert rc["state"]["lane_paused"] == {"protein": True, "mrna": True}
+    assert rc["state"]["lane_pause_reason"]["protein"] == "nb_protein_max_runs_reached"
+    assert rc["state"]["lane_pause_reason"]["mrna"] == "nb09_max_runs_reached"
 
-    st_nb09 = make_state(
-        nb_protein_done=True,
-        nb02_completed=True,
-        runs_launched={"nb_protein": 10, "nb02": 1, "nb09": 90},
-    )
-    r2 = orchestrator.step(st_nb09, cfg, client, now=T0)
-    assert r2["launched"] is None
-    assert r2["state"]["paused"] is True
-    assert r2["state"]["pause_reason"] == "nb09_max_runs_reached"
-    assert client.pushed == []
-
-
-def test_grace_min_interval_dry_run_and_manual_actions() -> None:
-    cfg = make_config()
-    client = FakeKaggleClient()
-
-    # Launch grace guard.
+    # Launch grace guard per lane.
     st_grace = make_state(
-        active_job="nb_protein",
-        last_launched_utc="2026-12-25T11:57:00Z",  # 3m ago < 5m grace
+        active_jobs={"protein": "nb_protein", "mrna": None},
+        lane_last_launched_utc={"protein": "2026-12-25T11:57:00Z", "mrna": None},
     )
-    rg = orchestrator.step(st_grace, cfg, client, now=T0)
-    assert rg["launched"] is None
-    assert rg["state_changed"] is False
+    rg = orchestrator.step(st_grace, cfg, client, now=T0, repo_root=REPO_ROOT)
+    assert rg["launched"] == ["nb02"]
+    assert "protein] GRACE HOLD" in rg["message"]
 
-    # Min launch interval guard.
-    st_int = make_state(last_launched_utc="2026-12-25T11:50:00Z")  # 10m ago < 20m min interval
-    ri = orchestrator.step(st_int, cfg, client, now=T0)
-    assert ri["launched"] is None
-    assert ri["state_changed"] is False
-    assert "COOLDOWN" in ri["message"]
+    # Min launch interval per lane.
+    st_int = make_state(lane_last_launched_utc={"protein": "2026-12-25T11:50:00Z", "mrna": None})
+    ri = orchestrator.step(st_int, cfg, client, now=T0, repo_root=REPO_ROOT)
+    assert ri["launched"] == ["nb02"]
+    assert "protein] COOLDOWN" in ri["message"]
 
     # Dry-run never pushes.
+    client_dr = FakeKaggleClient()
     st_ok = make_state()
-    rd = orchestrator.step(st_ok, cfg, client, now=T0, dry_run=True)
-    assert rd["launched"] is None
+    rd = orchestrator.step(st_ok, cfg, client_dr, now=T0, dry_run=True)
+    assert rd["launched"] == []
     assert "DRY-RUN: would launch nb_protein" in rd["message"]
-    assert client.pushed == []
+    assert "DRY-RUN: would launch nb02" in rd["message"]
+    assert client_dr.pushed == []
 
     # Manual actions.
     paused, ch, _ = orchestrator.apply_manual_action(st_ok, "pause")
     assert ch and paused["paused"] is True
+    paused["lane_paused"] = {"protein": True, "mrna": True}
     paused["consecutive_errors"] = {"nb_protein": 1, "nb02": 1, "nb09": 1}
     resumed, ch, _ = orchestrator.apply_manual_action(paused, "resume")
     assert ch and resumed["paused"] is False
+    assert resumed["lane_paused"] == {"protein": False, "mrna": False}
     assert resumed["consecutive_errors"] == {"nb_protein": 0, "nb02": 0, "nb09": 0}
 
     rp, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-protein")
-    assert ch and rp["phase"] == "DAILY_SEQUENCE" and rp["last_launched_job"] == "nb09" and rp["paused"] is False
+    assert ch and rp["lane_paused"]["protein"] is False and rp["active_jobs"]["protein"] is None
     r2, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-nb02")
-    assert ch and r2["phase"] == "DAILY_SEQUENCE" and r2["last_launched_job"] == "nb_protein" and r2["nb02_completed"] is False
+    assert ch and r2["lane_paused"]["mrna"] is False and r2["nb02_completed"] is False
     r9, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-nb09")
-    assert ch and r9["phase"] == "DAILY_SEQUENCE" and r9["last_launched_job"] == "nb_protein" and r9["nb09_done"] is False
+    assert ch and r9["lane_paused"]["mrna"] is False and r9["nb09_done"] is False
 
 
-def test_legacy_state_backfills_last_launched_utc_by_job() -> None:
+def test_legacy_state_backfills_into_2_lanes() -> None:
     cfg = make_config()
     st_legacy = {
-        "phase": "LOOP_NB09",
-        "nb_protein_done": True,
-        "nb02_completed": True,
+        "phase": "DAILY_SEQUENCE",
+        "nb_protein_done": False,
+        "nb02_completed": False,
         "nb09_done": False,
-        "active_job": "nb09",
-        "last_launched_job": "nb09",
-        "last_launched_utc": "2026-12-25T00:00:00Z",
+        "active_job": "nb_protein",
+        "last_launched_job": "nb_protein",
+        "last_launched_utc": "2026-12-25T11:00:00Z",
         "last_finished_utc": None,
-        "runs_launched": {"nb_protein": 5, "nb02": 1, "nb09": 1},
+        "runs_launched": {"nb_protein": 1, "nb02": 0, "nb09": 0},
         "consecutive_errors": {"nb_protein": 0, "nb02": 0, "nb09": 0},
         "paused": False,
         "pause_reason": "",
         "last_action": "legacy",
     }
-    c_soft = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=100"})
-    res = orchestrator.step(st_legacy, cfg, c_soft, now=T0)  # 12h after nb09 launch
-    assert res["launched"] is None
-    assert "DAILY_CAP: nb09" in res["message"]
-    assert res["state"]["last_launched_utc_by_job"]["nb09"] == "2026-12-25T00:00:00Z"
+    client = FakeKaggleClient({PROT_SLUG: "RUNNING", NB02_SLUG: "ERROR", NB09_SLUG: "CANCEL_ACKNOWLEDGED"})
+    res = orchestrator.step(st_legacy, cfg, client, now=T0, repo_root=REPO_ROOT)
+    assert res["launched"] == ["nb02"]
+    assert res["state"]["active_jobs"] == {"protein": "nb_protein", "mrna": "nb02"}
 
 
 def test_notebooks_metadata_and_nb09_scientific_guardrails() -> None:

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Strict sequential Kaggle scheduler for nb_protein, nb02, and nb09 on tlabtool.
+"""2-lane Kaggle scheduler for tlabtool.
 
-Ensures the three managed notebooks never execute simultaneously by checking the
-live status of ALL three notebooks before making any state transition or launch.
+Lane 1 (`protein`): `nb_protein` runs independently with self-mutex only (2x/day).
+Lane 2 (`mrna`):    `nb02` -> `nb09` enforces a strict 2-way mutual-exclusion lock
+                    between `nb02` and `nb09` ONLY (can run in parallel with
+                    `nb_protein`). `nb09` is capped at strictly 1x/day via
+                    `min_launch_interval_hours`.
 """
 from __future__ import annotations
 
@@ -18,6 +21,17 @@ from typing import Any, Protocol
 
 TERMINAL_STATUSES = frozenset({"COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"})
 MANAGED_JOBS = ("nb_protein", "nb02", "nb09")
+LANES = ("protein", "mrna")
+LANE_JOBS: dict[str, tuple[str, ...]] = {
+    "protein": ("nb_protein",),
+    "mrna": ("nb02", "nb09"),
+}
+JOB_TO_LANE: dict[str, str] = {
+    "nb_protein": "protein",
+    "nb02": "mrna",
+    "nb09": "mrna",
+}
+DEFAULT_MAX_RUNS = {"nb_protein": 30, "nb02": 2, "nb09": 90}
 MANUAL_ACTIONS = ("pause", "resume", "reset-protein", "reset-nb02", "reset-nb09")
 
 
@@ -93,22 +107,55 @@ def normalize_status(raw: Any) -> str:
     return text or "UNKNOWN"
 
 
-ACTIVE_PHASES = frozenset({"DAILY_SEQUENCE", "LOOP_PROTEIN", "RUN_NB02", "LOOP_NB09"})
-DEFAULT_MAX_RUNS = {"nb_protein": 30, "nb02": 2, "nb09": 90}
-
-
 def _ensure_state_maps(state: dict[str, Any]) -> None:
+    active_jobs = state.setdefault("active_jobs", {})
+    lane_last_launched = state.setdefault("lane_last_launched_utc", {})
+    lane_last_finished = state.setdefault("lane_last_finished_utc", {})
+    last_by_job = state.setdefault("last_launched_utc_by_job", {})
     runs = state.setdefault("runs_launched", {})
     errs = state.setdefault("consecutive_errors", {})
-    last_by_job = state.setdefault("last_launched_utc_by_job", {})
+    lane_paused = state.setdefault("lane_paused", {})
+    lane_pause_reason = state.setdefault("lane_pause_reason", {})
+
+    for lane in LANES:
+        active_jobs.setdefault(lane, None)
+        lane_last_launched.setdefault(lane, None)
+        lane_last_finished.setdefault(lane, None)
+        lane_paused.setdefault(lane, False)
+        lane_pause_reason.setdefault(lane, "")
+
     for name in MANAGED_JOBS:
+        last_by_job.setdefault(name, None)
         runs.setdefault(name, 0)
         errs.setdefault(name, 0)
-        last_by_job.setdefault(name, None)
-    last_job = state.get("last_launched_job")
-    last_utc = state.get("last_launched_utc")
-    if last_job in MANAGED_JOBS and last_utc and not last_by_job.get(last_job):
-        last_by_job[last_job] = last_utc
+
+    state.setdefault("paused", False)
+    state.setdefault("pause_reason", "")
+    state.setdefault("nb_protein_done", False)
+    state.setdefault("nb02_completed", False)
+    state.setdefault("nb09_done", False)
+
+    # Smoothly backfill from older single-lane state format if present.
+    legacy_active = state.get("active_job")
+    if legacy_active in JOB_TO_LANE:
+        lane = JOB_TO_LANE[legacy_active]
+        if active_jobs.get(lane) is None:
+            active_jobs[lane] = legacy_active
+
+    legacy_last_job = state.get("last_launched_job")
+    legacy_last_utc = state.get("last_launched_utc")
+    if legacy_last_job in JOB_TO_LANE and legacy_last_utc:
+        lane = JOB_TO_LANE[legacy_last_job]
+        if not last_by_job.get(legacy_last_job):
+            last_by_job[legacy_last_job] = legacy_last_utc
+        if not lane_last_launched.get(lane):
+            lane_last_launched[lane] = legacy_last_utc
+
+    legacy_finished = state.get("last_finished_utc")
+    if legacy_last_job in JOB_TO_LANE and legacy_finished:
+        lane = JOB_TO_LANE[legacy_last_job]
+        if not lane_last_finished.get(lane):
+            lane_last_finished[lane] = legacy_finished
 
 
 def _check_log_done(
@@ -127,7 +174,8 @@ def _check_log_done(
     return False, "done_marker_not_found"
 
 
-def _cooldown_remaining_minutes(
+def _lane_cooldown_remaining_minutes(
+    lane: str,
     state: dict[str, Any],
     config: dict[str, Any],
     now: datetime,
@@ -136,12 +184,12 @@ def _cooldown_remaining_minutes(
     min_interval_min = float(config.get("min_launch_interval_minutes", 20))
     remaining = 0.0
 
-    last_finished = parse_utc(state.get("last_finished_utc"))
+    last_finished = parse_utc(state.get("lane_last_finished_utc", {}).get(lane))
     if last_finished is not None:
         elapsed_min = (now - last_finished).total_seconds() / 60.0
         remaining = max(remaining, cooldown_min - elapsed_min)
 
-    last_launched = parse_utc(state.get("last_launched_utc"))
+    last_launched = parse_utc(state.get("lane_last_launched_utc", {}).get(lane))
     if last_launched is not None:
         elapsed_min = (now - last_launched).total_seconds() / 60.0
         remaining = max(remaining, min_interval_min - elapsed_min)
@@ -169,254 +217,114 @@ def _job_max_runs(jobs: dict[str, Any], job_name: str, default: int) -> int:
     return int(jobs[job_name].get("max_runs", default))
 
 
-def _record_error_and_maybe_pause(
+def _record_lane_error(
+    lane: str,
     new_state: dict[str, Any],
     job_name: str,
     job_status: str,
     max_errors: int,
-    statuses: dict[str, str],
-) -> dict[str, Any]:
+) -> str:
     count = int(new_state["consecutive_errors"].get(job_name, 0)) + 1
     new_state["consecutive_errors"][job_name] = count
-    new_state["last_action"] = f"{job_name}_failed_{job_status.lower()}_{count}"
-    msg = f"{job_name} ended with {job_status} (consecutive_errors={count}/{max_errors})."
+    msg = (
+        f"[{lane}] {job_name} ended with {job_status} "
+        f"(consecutive_errors={count}/{max_errors})."
+    )
     if count >= max_errors:
-        new_state["paused"] = True
-        new_state["pause_reason"] = f"{job_name}_{job_status.lower()}_x{count}"
-        msg += f" Circuit breaker triggered: PAUSED ({new_state['pause_reason']})."
-    return {
-        "state": new_state,
-        "state_changed": True,
-        "launched": None,
-        "statuses": statuses,
-        "message": msg,
-        "exit_code": 0,
-    }
+        reason = f"{job_name}_{job_status.lower()}_x{count}"
+        new_state["lane_paused"][lane] = True
+        new_state["lane_pause_reason"][lane] = reason
+        msg += f" Circuit breaker triggered: lane PAUSED ({reason})."
+    return msg
 
 
-def _try_launch_job(
-    job_name: str,
+def _next_job_for_lane(lane: str, state: dict[str, Any]) -> str | None:
+    if lane == "protein":
+        return None if state.get("nb_protein_done") else "nb_protein"
+    if not state.get("nb02_completed"):
+        return "nb02"
+    return None if state.get("nb09_done") else "nb09"
+
+
+def _step_lane(
+    lane: str,
     new_state: dict[str, Any],
     config: dict[str, Any],
     client: KaggleClient,
     current_time: datetime,
     now_iso: str,
     statuses: dict[str, str],
+    status_errors: dict[str, str],
     dry_run: bool,
     repo_root: Path | None,
-    state_changed: bool,
-    transition_notes: list[str],
-    default_max_runs: int,
-) -> dict[str, Any]:
+) -> tuple[bool, str | None, str, int]:
+    """Advance one independent lane (`protein` or `mrna`).
+
+    Returns `(state_changed, launched_job_or_none, message, exit_code)`.
+    """
     jobs = config["jobs"]
-    runs_launched = int(new_state["runs_launched"].get(job_name, 0))
-    max_runs = _job_max_runs(jobs, job_name, default_max_runs)
-    if runs_launched >= max_runs:
-        new_state["paused"] = True
-        new_state["pause_reason"] = f"{job_name}_max_runs_reached"
-        new_state["last_action"] = f"paused_max_{job_name}_runs"
-        prefix = f"{'; '.join(transition_notes)}. " if transition_notes else ""
-        return {
-            "state": new_state,
-            "state_changed": True,
-            "launched": None,
-            "statuses": statuses,
-            "message": f"{prefix}PAUSED: {job_name} runs_launched={runs_launched} reached max_runs={max_runs}.",
-            "exit_code": 0,
-        }
+    lane_job_names = LANE_JOBS[lane]
 
-    rem = _cooldown_remaining_minutes(new_state, config, current_time)
-    if rem > 0:
-        prefix = "; ".join(transition_notes)
-        msg = (
-            f"{prefix}. Cooldown waiting {rem:.1f}m before launching {job_name}."
-            if prefix
-            else f"COOLDOWN: waiting {rem:.1f}m before launching {job_name}."
+    # a. Lane-scoped fail-closed API error check.
+    lane_api_errors = {j: status_errors[j] for j in lane_job_names if j in status_errors}
+    if lane_api_errors:
+        return (
+            False,
+            None,
+            f"[{lane}] FAIL-CLOSED: status lookup error(s) {lane_api_errors}. No kernel launched.",
+            2,
         )
-        return {
-            "state": new_state,
-            "state_changed": state_changed,
-            "launched": None,
-            "statuses": statuses,
-            "message": msg,
-            "exit_code": 0,
-        }
 
-    job_rem = _job_interval_remaining_minutes(job_name, new_state, config, current_time)
-    if job_rem > 0:
-        prefix = "; ".join(transition_notes)
-        cap_msg = (
-            f"DAILY_CAP: {job_name} waiting {job_rem / 60.0:.1f}h "
-            f"({job_rem:.0f}m) before next allowed run."
-        )
-        msg = f"{prefix}. {cap_msg}" if prefix else cap_msg
-        return {
-            "state": new_state,
-            "state_changed": state_changed,
-            "launched": None,
-            "statuses": statuses,
-            "message": msg,
-            "exit_code": 0,
-        }
-
-    raw_folder = jobs[job_name]["folder"]
-    folder = str((repo_root / raw_folder).resolve()) if repo_root is not None else raw_folder
-    if not dry_run:
-        client.push_kernel(folder)
-
-    new_runs = runs_launched + 1
-    new_state["active_job"] = job_name
-    new_state["last_launched_job"] = job_name
-    new_state["last_launched_utc"] = now_iso
-    new_state["last_launched_utc_by_job"][job_name] = now_iso
-    new_state["runs_launched"][job_name] = new_runs
-    new_state["last_action"] = (
-        f"launched_{job_name}_run_{new_runs}"
-        if not dry_run
-        else f"dry_run_would_launch_{job_name}_run_{new_runs}"
-    )
-    action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
-    launch_msg = f"{action_verb} {job_name} ({jobs[job_name]['slug']}) run #{new_runs}."
-    msg = f"{'; '.join(transition_notes)}. {launch_msg}" if transition_notes else launch_msg
-    return {
-        "state": new_state,
-        "state_changed": True,
-        "launched": None if dry_run else job_name,
-        "statuses": statuses,
-        "message": msg,
-        "exit_code": 0,
-    }
-
-
-def step(
-    state: dict[str, Any],
-    config: dict[str, Any],
-    client: KaggleClient,
-    now: datetime | None = None,
-    dry_run: bool = False,
-    repo_root: Path | None = None,
-) -> dict[str, Any]:
-    """Run a single deterministic scheduler tick across nb_protein -> nb02 -> nb09."""
-    current_time = now or utc_now()
-    now_iso = format_utc(current_time)
-    new_state = copy.deepcopy(state)
-    _ensure_state_maps(new_state)
-    jobs = config["jobs"]
-
-    # 1. Hard 3-Way Mutual-Exclusion Lock: always query ALL managed notebooks first.
-    statuses: dict[str, str] = {}
-    for job_name in MANAGED_JOBS:
-        slug = jobs[job_name]["slug"]
-        try:
-            raw_status = client.get_status(slug)
-            statuses[job_name] = normalize_status(raw_status)
-        except Exception as exc:
-            msg = (
-                f"FAIL-CLOSED: unable to query status for {job_name} ({slug}): "
-                f"{type(exc).__name__}: {exc}. No kernel launched."
-            )
-            return {
-                "state": new_state,
-                "state_changed": False,
-                "launched": None,
-                "statuses": statuses,
-                "message": msg,
-                "exit_code": 2,
-            }
-
-    non_terminal = {
-        name: st for name, st in statuses.items() if st not in TERMINAL_STATUSES
-    }
+    # b. Lane-scoped mutual-exclusion lock (`protein`: self; `mrna`: nb02 <-> nb09 ONLY).
+    lane_statuses = {j: statuses[j] for j in lane_job_names}
+    non_terminal = {j: st for j, st in lane_statuses.items() if st not in TERMINAL_STATUSES}
     if non_terminal:
-        msg = (
-            f"MUTEX HOLD: active/non-terminal managed job(s) {non_terminal} "
-            f"(statuses={statuses}). No kernel launched."
+        return (
+            False,
+            None,
+            f"[{lane}] MUTEX HOLD: active/non-terminal {non_terminal} (statuses={lane_statuses}).",
+            0,
         )
-        return {
-            "state": new_state,
-            "state_changed": False,
-            "launched": None,
-            "statuses": statuses,
-            "message": msg,
-            "exit_code": 0,
-        }
 
-    # 2. Launch-grace race guard: avoid trusting stale COMPLETE right after push.
-    active_job = new_state.get("active_job")
+    # c. Lane-scoped launch-grace race guard.
+    active_job = new_state["active_jobs"].get(lane)
     grace_min = float(config.get("launch_grace_minutes", 5))
-    last_launched = parse_utc(new_state.get("last_launched_utc"))
-    if active_job and last_launched is not None:
-        elapsed_since_launch = (current_time - last_launched).total_seconds() / 60.0
+    lane_last_launched = parse_utc(new_state["lane_last_launched_utc"].get(lane))
+    if active_job and lane_last_launched is not None:
+        elapsed_since_launch = (current_time - lane_last_launched).total_seconds() / 60.0
         if elapsed_since_launch < grace_min:
             wait_min = grace_min - elapsed_since_launch
-            msg = (
-                f"GRACE HOLD: {active_job} launched {elapsed_since_launch:.1f}m ago "
-                f"(< {grace_min:.1f}m grace, {wait_min:.1f}m left). "
-                f"Ignoring terminal statuses={statuses}."
+            return (
+                False,
+                None,
+                f"[{lane}] GRACE HOLD: {active_job} launched {elapsed_since_launch:.1f}m ago "
+                f"(< {grace_min:.1f}m grace, {wait_min:.1f}m left).",
+                0,
             )
-            return {
-                "state": new_state,
-                "state_changed": False,
-                "launched": None,
-                "statuses": statuses,
-                "message": msg,
-                "exit_code": 0,
-            }
 
-    # 3. Pause & ALL_DONE checks.
-    if new_state.get("paused"):
-        msg = (
-            f"PAUSED ({new_state.get('pause_reason') or 'manual'}). "
-            f"Statuses={statuses}. No kernel launched."
+    # d. Lane pause check.
+    if new_state["lane_paused"].get(lane):
+        reason = new_state["lane_pause_reason"].get(lane) or "manual"
+        return (
+            False,
+            None,
+            f"[{lane}] PAUSED ({reason}). Statuses={lane_statuses}.",
+            0,
         )
-        return {
-            "state": new_state,
-            "state_changed": False,
-            "launched": None,
-            "statuses": statuses,
-            "message": msg,
-            "exit_code": 0,
-        }
-
-    phase = new_state.get("phase", "LOOP_PROTEIN")
-    if phase == "ALL_DONE":
-        msg = f"ALL_DONE. Statuses={statuses}. No further runs scheduled."
-        return {
-            "state": new_state,
-            "state_changed": False,
-            "launched": None,
-            "statuses": statuses,
-            "message": msg,
-            "exit_code": 0,
-        }
 
     max_errors = int(config.get("max_consecutive_errors", 1))
     state_changed = False
-    transition_notes: list[str] = []
+    notes: list[str] = []
 
-    # 4. 2-track strict alternating daily sequence:
-    #    Track 1 (12h): nb_protein (until DONE)
-    #    Track 2 (12h): nb02 (once) -> nb09 (1x/day via min_launch_interval_hours)
-    if phase not in ACTIVE_PHASES:
-        new_state["paused"] = True
-        new_state["pause_reason"] = f"unknown_phase:{phase}"
-        return {
-            "state": new_state,
-            "state_changed": True,
-            "launched": None,
-            "statuses": statuses,
-            "message": f"FAIL-CLOSED: unknown phase '{phase}'. Paused.",
-            "exit_code": 1,
-        }
-
-    if active_job in MANAGED_JOBS:
+    # e. Finalize active job in this lane if it has reached a terminal status.
+    if active_job in lane_job_names:
         st_active = statuses[active_job]
-        new_state["last_finished_utc"] = now_iso
-        new_state["active_job"] = None
+        new_state["active_jobs"][lane] = None
+        new_state["lane_last_finished_utc"][lane] = now_iso
         if st_active != "COMPLETE":
-            return _record_error_and_maybe_pause(
-                new_state, active_job, st_active, max_errors, statuses
-            )
+            err_msg = _record_lane_error(lane, new_state, active_job, st_active, max_errors)
+            return True, None, err_msg, 0
+
         new_state["consecutive_errors"][active_job] = 0
         state_changed = True
         if active_job == "nb_protein":
@@ -427,15 +335,12 @@ def step(
             )
             if is_done:
                 new_state["nb_protein_done"] = True
-                new_state["last_action"] = "nb_protein_done"
-                transition_notes.append(f"nb_protein DONE ({log_note})")
+                notes.append(f"nb_protein DONE ({log_note})")
             else:
-                new_state["last_action"] = "nb_protein_chunk_complete"
-                transition_notes.append(f"nb_protein chunk COMPLETE ({log_note})")
+                notes.append(f"nb_protein chunk COMPLETE ({log_note})")
         elif active_job == "nb02":
             new_state["nb02_completed"] = True
-            new_state["last_action"] = "nb02_complete"
-            transition_notes.append("nb02 COMPLETE")
+            notes.append("nb02 COMPLETE")
         elif active_job == "nb09":
             is_done, log_note = _check_log_done(
                 client,
@@ -444,11 +349,142 @@ def step(
             )
             if is_done:
                 new_state["nb09_done"] = True
-                new_state["last_action"] = "nb09_reached_done"
-                transition_notes.append(f"nb09 DONE ({log_note})")
+                notes.append(f"nb09 DONE ({log_note})")
             else:
-                new_state["last_action"] = "nb09_chunk_complete"
-                transition_notes.append(f"nb09 chunk COMPLETE ({log_note})")
+                notes.append(f"nb09 chunk COMPLETE ({log_note})")
+
+    # f. Select next job in this lane.
+    next_job = _next_job_for_lane(lane, new_state)
+    if next_job is None:
+        prefix = f"{'; '.join(notes)}. " if notes else ""
+        return state_changed, None, f"[{lane}] {prefix}DONE.", 0
+
+    # g. Enforce max_runs, lane cooldown, and per-job daily interval cap.
+    runs_launched = int(new_state["runs_launched"].get(next_job, 0))
+    max_runs = _job_max_runs(jobs, next_job, DEFAULT_MAX_RUNS[next_job])
+    if runs_launched >= max_runs:
+        new_state["lane_paused"][lane] = True
+        new_state["lane_pause_reason"][lane] = f"{next_job}_max_runs_reached"
+        prefix = f"{'; '.join(notes)}. " if notes else ""
+        return (
+            True,
+            None,
+            f"[{lane}] {prefix}PAUSED: {next_job} runs_launched={runs_launched} reached max_runs={max_runs}.",
+            0,
+        )
+
+    rem = _lane_cooldown_remaining_minutes(lane, new_state, config, current_time)
+    if rem > 0:
+        prefix = f"{'; '.join(notes)}. " if notes else ""
+        return (
+            state_changed,
+            None,
+            f"[{lane}] {prefix}COOLDOWN: waiting {rem:.1f}m before launching {next_job}.",
+            0,
+        )
+
+    job_rem = _job_interval_remaining_minutes(next_job, new_state, config, current_time)
+    if job_rem > 0:
+        prefix = f"{'; '.join(notes)}. " if notes else ""
+        return (
+            state_changed,
+            None,
+            f"[{lane}] {prefix}DAILY_CAP: {next_job} waiting {job_rem / 60.0:.1f}h "
+            f"({job_rem:.0f}m) before next allowed run.",
+            0,
+        )
+
+    # h. Launch next_job.
+    raw_folder = jobs[next_job]["folder"]
+    folder = str((repo_root / raw_folder).resolve()) if repo_root is not None else raw_folder
+    if not dry_run:
+        client.push_kernel(folder)
+
+    new_runs = runs_launched + 1
+    new_state["active_jobs"][lane] = next_job
+    new_state["lane_last_launched_utc"][lane] = now_iso
+    new_state["last_launched_utc_by_job"][next_job] = now_iso
+    new_state["runs_launched"][next_job] = new_runs
+
+    action_verb = "DRY-RUN: would launch" if dry_run else "LAUNCHED"
+    launch_msg = f"{action_verb} {next_job} ({jobs[next_job]['slug']}) run #{new_runs}."
+    prefix = f"{'; '.join(notes)}. " if notes else ""
+    return True, (None if dry_run else next_job), f"[{lane}] {prefix}{launch_msg}", 0
+
+
+def step(
+    state: dict[str, Any],
+    config: dict[str, Any],
+    client: KaggleClient,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Run one deterministic scheduler tick across independent `protein` and `mrna` lanes."""
+    current_time = now or utc_now()
+    now_iso = format_utc(current_time)
+    new_state = copy.deepcopy(state)
+    _ensure_state_maps(new_state)
+    jobs = config["jobs"]
+
+    # Query status of all 3 managed notebooks independently.
+    statuses: dict[str, str] = {}
+    status_errors: dict[str, str] = {}
+    for job_name in MANAGED_JOBS:
+        slug = jobs[job_name]["slug"]
+        try:
+            raw_status = client.get_status(slug)
+            statuses[job_name] = normalize_status(raw_status)
+        except Exception as exc:
+            status_errors[job_name] = f"{type(exc).__name__}: {exc}"
+
+    if new_state.get("paused"):
+        msg = (
+            f"PAUSED ({new_state.get('pause_reason') or 'manual'}). "
+            f"Statuses={statuses}. Errors={status_errors or '-'}."
+        )
+        return {
+            "state": new_state,
+            "state_changed": False,
+            "launched": [],
+            "statuses": statuses,
+            "message": msg,
+            "exit_code": 0,
+        }
+
+    if new_state.get("phase") == "ALL_DONE":
+        return {
+            "state": new_state,
+            "state_changed": False,
+            "launched": [],
+            "statuses": statuses,
+            "message": f"ALL_DONE. Statuses={statuses}. No further runs scheduled.",
+            "exit_code": 0,
+        }
+
+    any_changed = False
+    launched: list[str] = []
+    messages: list[str] = []
+    max_exit_code = 0
+
+    for lane in LANES:
+        changed, l_job, l_msg, l_rc = _step_lane(
+            lane=lane,
+            new_state=new_state,
+            config=config,
+            client=client,
+            current_time=current_time,
+            now_iso=now_iso,
+            statuses=statuses,
+            status_errors=status_errors,
+            dry_run=dry_run,
+            repo_root=repo_root,
+        )
+        any_changed = any_changed or changed
+        if l_job is not None:
+            launched.append(l_job)
+        messages.append(l_msg)
+        max_exit_code = max(max_exit_code, l_rc)
 
     if (
         new_state.get("nb_protein_done")
@@ -457,44 +493,22 @@ def step(
     ):
         new_state["phase"] = "ALL_DONE"
         new_state["last_action"] = "all_done"
-        prefix = f"{'; '.join(transition_notes)}. " if transition_notes else ""
-        return {
-            "state": new_state,
-            "state_changed": True,
-            "launched": None,
-            "statuses": statuses,
-            "message": f"{prefix}ALL_DONE (nb_protein, nb02, nb09 all finished).",
-            "exit_code": 0,
-        }
-
-    track1 = None if new_state.get("nb_protein_done") else "nb_protein"
-    track2 = (
-        "nb02"
-        if not new_state.get("nb02_completed")
-        else (None if new_state.get("nb09_done") else "nb09")
-    )
-    last_job = new_state.get("last_launched_job")
-    if track1 is not None and track2 is not None:
-        next_job = track2 if last_job == "nb_protein" else track1
+        any_changed = True
     else:
-        next_job = track1 or track2
+        new_state["phase"] = "PARALLEL_LANES"
+        if launched:
+            new_state["last_action"] = "launched_" + "_and_".join(launched)
+        elif any_changed:
+            new_state["last_action"] = "lanes_updated"
 
-    assert next_job is not None
-    new_state["phase"] = "DAILY_SEQUENCE"
-    return _try_launch_job(
-        next_job,
-        new_state,
-        config,
-        client,
-        current_time,
-        now_iso,
-        statuses,
-        dry_run,
-        repo_root,
-        state_changed,
-        transition_notes,
-        default_max_runs=DEFAULT_MAX_RUNS[next_job],
-    )
+    return {
+        "state": new_state,
+        "state_changed": any_changed,
+        "launched": launched,
+        "statuses": statuses,
+        "message": " | ".join(messages),
+        "exit_code": max_exit_code,
+    }
 
 
 def apply_manual_action(
@@ -510,50 +524,58 @@ def apply_manual_action(
         new_state["paused"] = True
         new_state["pause_reason"] = "manual"
         new_state["last_action"] = "manual_pause"
-        return new_state, True, "Scheduler paused manually."
+        return new_state, True, "Scheduler paused manually (both lanes)."
 
     if action == "resume":
         new_state["paused"] = False
         new_state["pause_reason"] = ""
+        new_state["lane_paused"] = {lane: False for lane in LANES}
+        new_state["lane_pause_reason"] = {lane: "" for lane in LANES}
         new_state["consecutive_errors"] = {name: 0 for name in MANAGED_JOBS}
         new_state["last_action"] = "manual_resume"
-        return new_state, True, "Scheduler resumed and consecutive error counters reset."
+        return new_state, True, "Scheduler resumed (both lanes) and consecutive error counters reset."
 
     if action == "reset-protein":
-        new_state["phase"] = "DAILY_SEQUENCE"
+        new_state["phase"] = "PARALLEL_LANES"
         new_state["nb_protein_done"] = False
-        new_state["active_job"] = None
-        new_state["last_launched_job"] = "nb09"
+        new_state["active_jobs"]["protein"] = None
+        new_state["lane_last_launched_utc"]["protein"] = None
         new_state["last_launched_utc_by_job"]["nb_protein"] = None
+        new_state["lane_paused"]["protein"] = False
+        new_state["lane_pause_reason"]["protein"] = ""
         new_state["paused"] = False
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb_protein"] = 0
         new_state["last_action"] = "manual_reset_protein"
-        return new_state, True, "Reset to DAILY_SEQUENCE targeting nb_protein next (respecting mutex and min launch interval)."
+        return new_state, True, "Reset `protein` lane to run nb_protein next (self-mutex enforced)."
 
     if action == "reset-nb02":
-        new_state["phase"] = "DAILY_SEQUENCE"
+        new_state["phase"] = "PARALLEL_LANES"
         new_state["nb02_completed"] = False
-        new_state["active_job"] = None
-        new_state["last_launched_job"] = "nb_protein"
+        new_state["active_jobs"]["mrna"] = None
+        new_state["lane_last_launched_utc"]["mrna"] = None
         new_state["last_launched_utc_by_job"]["nb02"] = None
+        new_state["lane_paused"]["mrna"] = False
+        new_state["lane_pause_reason"]["mrna"] = ""
         new_state["paused"] = False
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb02"] = 0
         new_state["last_action"] = "manual_reset_nb02"
-        return new_state, True, "Reset to DAILY_SEQUENCE targeting nb02 next (respecting mutex and min launch interval)."
+        return new_state, True, "Reset `mrna` lane to run nb02 next (nb02 <-> nb09 mutex enforced)."
 
     if action == "reset-nb09":
-        new_state["phase"] = "DAILY_SEQUENCE"
+        new_state["phase"] = "PARALLEL_LANES"
         new_state["nb09_done"] = False
-        new_state["active_job"] = None
-        new_state["last_launched_job"] = "nb_protein"
+        new_state["active_jobs"]["mrna"] = None
+        new_state["lane_last_launched_utc"]["mrna"] = None
         new_state["last_launched_utc_by_job"]["nb09"] = None
+        new_state["lane_paused"]["mrna"] = False
+        new_state["lane_pause_reason"]["mrna"] = ""
         new_state["paused"] = False
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb09"] = 0
         new_state["last_action"] = "manual_reset_nb09"
-        return new_state, True, "Reset to DAILY_SEQUENCE targeting nb09 next (respecting mutex and min launch interval)."
+        return new_state, True, "Reset `mrna` lane to run nb09 next (nb02 <-> nb09 mutex enforced)."
 
     raise ValueError(f"Unsupported manual action: {action}")
 
@@ -570,19 +592,22 @@ def write_step_summary(
         return
     runs = state.get("runs_launched", {})
     last_by_job = state.get("last_launched_utc_by_job", {})
+    active = state.get("active_jobs", {})
+    lp = state.get("lane_paused", {})
+    lpr = state.get("lane_pause_reason", {})
     lines = [
-        "### Kaggle Sequential Scheduler Summary",
+        "### Kaggle 2-Lane Scheduler Summary",
         "",
         "| Field | Value |",
         "| --- | --- |",
         f"| Action | `{action}` |",
         f"| Phase | `{state.get('phase')}` |",
-        f"| Active Job | `{state.get('active_job')}` |",
-        f"| Last Launched Job | `{state.get('last_launched_job')}` |",
+        f"| Global Paused | `{state.get('paused')}` (`{state.get('pause_reason') or '-'}`) |",
+        f"| Lane `protein` | active=`{active.get('protein')}`, paused=`{lp.get('protein')}` (`{lpr.get('protein') or '-'}`) |",
+        f"| Lane `mrna` (`nb02`↔`nb09`) | active=`{active.get('mrna')}`, paused=`{lp.get('mrna')}` (`{lpr.get('mrna') or '-'}`) |",
         f"| `nb_protein` | `{statuses.get('nb_protein', 'N/A')}` (runs={runs.get('nb_protein', 0)}, done={state.get('nb_protein_done')}, last={last_by_job.get('nb_protein') or '-'}) |",
         f"| `nb02` | `{statuses.get('nb02', 'N/A')}` (runs={runs.get('nb02', 0)}, completed={state.get('nb02_completed')}, last={last_by_job.get('nb02') or '-'}) |",
         f"| `nb09` | `{statuses.get('nb09', 'N/A')}` (runs={runs.get('nb09', 0)}, done={state.get('nb09_done')}, last={last_by_job.get('nb09') or '-'}) |",
-        f"| Paused | `{state.get('paused')}` (`{state.get('pause_reason') or '-'}`) |",
         f"| State Changed | `{state_changed}` |",
         f"| Message | {message} |",
         "",
@@ -602,7 +627,7 @@ def save_json(path: Path, payload: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Strict sequential Kaggle notebook scheduler for nb_protein, nb02, and nb09."
+        description="2-lane Kaggle scheduler (`protein` independent; `nb02` <-> `nb09` strict sequential)."
     )
     parser.add_argument("--config", default="config/schedule.json", help="Path to schedule config JSON.")
     parser.add_argument("--state", default="state/queue_state.json", help="Path to queue state JSON.")
