@@ -10,9 +10,9 @@
     "nb02": {
       "slug": "tlabtool/notebook26dc1c1597",
       "folder": "kernels/nb02",
-      "done_log_regex": null,
-      "max_runs": 2,
-      "min_launch_interval_hours": 0
+      "done_log_regex": "\\[COMPLETE\\]\\s+NB02\\s+v7\\.9.*\\(COMPLETED\\)",
+      "max_runs": 30,
+      "min_launch_interval_hours": 20
     },
     "nb09": {
       "slug": "tlabtool/nb09-final-msa-deep-clean-pure",

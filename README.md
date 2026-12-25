@@ -9,30 +9,31 @@ All 3 kernels attach the **private** Kaggle dataset `tlabtool/tlabtool-rclone-pr
 | Lane | Job | Kaggle Slug | Cadence | Max Runs | Min Interval | Mutex Scope |
 | --- | --- | --- | --- | --- | --- | --- |
 | `protein` | `nb_protein` | `tlabtool/notebookb1de757e8c` (`NB_Protein_MSA_Bank_FULL_Human20k_VetCan_v4_2`) | Up to 2×/day (11h chunks until DONE) | `30` | `11h` | Self only |
-| `mrna` (1st) | `nb02` | `tlabtool/notebook26dc1c1597` (`NB02_Viral_v2_1`, hardened `rclone`/NCBI/MAFFT) | Single run | `2` | `0h` | `nb02` ↔ `nb09` |
-| `mrna` (2nd) | `nb09` | `tlabtool/nb09-final-msa-deep-clean-pure` (`NB09 v2.6`, pure EMBL-EBI `blastn`) | **Strictly 1×/day** (never 2×/day) | `90` | `20h` | `nb02` ↔ `nb09` |
+| `mrna` | `nb02` | `tlabtool/notebook26dc1c1597` (`NB02 v7.9 MANE 20K`, **pure `blastn`**, >109k nt full-length) | **Strictly 1×/day** alternating with `nb09` | `30` | `20h` | `nb02` ↔ `nb09` |
+| `mrna` | `nb09` | `tlabtool/nb09-final-msa-deep-clean-pure` (`NB09 v2.6`, **pure `blastn`**) | **Strictly 1×/day** alternating with `nb02` | `90` | `20h` | `nb02` ↔ `nb09` |
 
 ## 2 Independent Lanes (`30 */12 * * *`)
 
-Because Protein MSA (ColabFold) and mRNA/Viral MSA (EMBL-EBI / NCBI) do not share rate limits:
+Because Protein MSA (ColabFold) and mRNA MSA (EMBL-EBI `em_std_vrt`) do not share rate limits:
 
 ```text
 Lane 1 (protein):  nb_protein (11h chunks, 2x/day, self-mutex only)  ─────────▶ DONE
-Lane 2 (mrna):     nb02 (once) ──▶ nb09 (11h chunks, STRICTLY 1x/day) ────────▶ DONE
+Lane 2 (mrna):     nb02 (1x/day, 10.5h) ◀──▶ nb09 (1x/day, 11h)  ────────────▶ DONE
                    ▲ strict 2-way mutex ONLY between nb02 & nb09 ▲
 ```
 
-- `nb_protein` can run in parallel with either `nb02` or `nb09`.
-- `nb02` and `nb09` **never** overlap.
-- `nb09` runs **strictly after `nb02`** and **at most 1×/day** (`min_launch_interval_hours: 20` blocks the +12h tick with `DAILY_CAP`).
+- `nb_protein` runs independently in parallel with either `nb02` or `nb09`.
+- `nb02` (`NB02 v7.9 MANE 20K`) and `nb09` (`NB09 v2.6`) **never** overlap — they alternate strictly **12h + 12h = 24h/day** (**1×/day each**, enforced by `min_launch_interval_hours: 20`).
+- Even after one of `nb02` or `nb09` completes, the remaining one stays capped at **1×/day** (the +12h tick hits `DAILY_CAP`).
 - A failure or API error in one lane pauses **only that lane** — it never blocks the other lane.
 - Once all 3 jobs finish, the scheduler transitions to `ALL_DONE` and stops.
 
-## Scientific Methodology Guarantee (`NB09 v2.6`)
+## Scientific Methodology Guarantee (`NB02 v7.9` & `NB09 v2.6`)
 
-`kernels/nb09/nb09-final-msa-deep-clean-pure.ipynb` is locked to pure full-length **EMBL-EBI** `em_std_vrt` search — **no mapping, no tiling, no megablast**:
-- `EBI_DATABASE = "em_std_vrt"`, `EBI_PROGRAM = "blastn"`, `EBI_TASK = "blastn"`, `EBI_WORDSIZE = "11"`
-- Evolutionary diversity filtering: `EBI_FETCH_ALIGNMENTS = "500"` → `MAX_MSA_SEQS = 150`, `DIVERSITY_ID_CAP = 0.98`, `MAX_NEAR_QUERY_HITS = 25`
+Both mRNA notebooks are locked to pure full-length **EMBL-EBI** `em_std_vrt` search — **no mapping, no tiling, no cropping, no megablast**:
+- `EBI_DATABASE = "em_std_vrt"`, `EBI_TASK = "blastn"`, `EBI_WORDSIZE = "11"`, `EBI_FILTER = "T"`
+- Zero `megablast` references in executable code (guarded by automated `pytest` checks).
+- `NB09 v2.6` evolutionary diversity filtering: `EBI_FETCH_ALIGNMENTS = "500"` → `MAX_MSA_SEQS = 150`, `DIVERSITY_ID_CAP = 0.98`, `MAX_NEAR_QUERY_HITS = 25`.
 
 ## Safety Guarantees
 
@@ -41,7 +42,7 @@ Lane 2 (mrna):     nb02 (once) ──▶ nb09 (11h chunks, STRICTLY 1x/day) ─�
 - **Per-lane fail-closed & circuit breaker:** API errors or `max_consecutive_errors: 1` failures pause only the affected lane with zero retry spam.
 - **Fire-and-exit (no spam):** Runs twice daily (~15–22s each) and exits immediately. Pushes to `main` (ignoring `state/queue_state.json`) run read-only `dry-run` only.
 - **Launch-grace guard (5 min) & min interval (20 min):** Prevents stale `COMPLETE` races and rapid relaunches.
-- **Daily cap (`nb09: 20h`):** Guarantees `nb09` never runs twice in one day.
+- **Daily caps (`nb02: 20h`, `nb09: 20h`):** Guarantees neither mRNA notebook ever runs twice in one day.
 
 ## Important Kaggle UI Reminder
 

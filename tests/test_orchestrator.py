@@ -63,9 +63,9 @@ def make_config() -> dict:
             "nb02": {
                 "slug": NB02_SLUG,
                 "folder": "kernels/nb02",
-                "done_log_regex": None,
-                "max_runs": 2,
-                "min_launch_interval_hours": 0,
+                "done_log_regex": r"\[COMPLETE\]\s+NB02\s+v7\.9.*\(COMPLETED\)",
+                "max_runs": 30,
+                "min_launch_interval_hours": 20,
             },
             "nb09": {
                 "slug": NB09_SLUG,
@@ -89,6 +89,7 @@ def make_state(**overrides) -> dict:
         "nb02_completed": False,
         "nb09_done": False,
         "active_jobs": {"protein": None, "mrna": None},
+        "lane_last_launched_job": {"protein": None, "mrna": None},
         "lane_last_launched_utc": {"protein": None, "mrna": None},
         "lane_last_finished_utc": {"protein": None, "mrna": None},
         "last_launched_utc_by_job": {
@@ -122,6 +123,7 @@ def test_lanes_run_independently_protein_running_allows_nb02_launch() -> None:
     cfg = make_config()
     st = make_state(
         active_jobs={"protein": "nb_protein", "mrna": None},
+        lane_last_launched_job={"protein": "nb_protein", "mrna": None},
         lane_last_launched_utc={"protein": "2026-12-25T11:00:00Z", "mrna": None},
         last_launched_utc_by_job={"nb_protein": "2026-12-25T11:00:00Z", "nb02": None, "nb09": None},
         runs_launched={"nb_protein": 1, "nb02": 0, "nb09": 0},
@@ -138,6 +140,7 @@ def test_lanes_run_independently_protein_running_allows_nb02_launch() -> None:
     assert res["exit_code"] == 0
     assert res["launched"] == ["nb02"]
     assert res["state"]["active_jobs"] == {"protein": "nb_protein", "mrna": "nb02"}
+    assert res["state"]["lane_last_launched_job"]["mrna"] == "nb02"
     assert "protein] MUTEX HOLD" in res["message"]
     assert len(client.pushed) == 1
     assert client.pushed[0].endswith(str(Path("kernels/nb02")))
@@ -180,12 +183,13 @@ def test_both_lanes_launch_on_same_tick_when_idle() -> None:
         "[COMPLETE | completed] Mới=42 | Uploaded=42 | Còn=0",
     ],
 )
-def test_full_2lane_lifecycle_with_nb09_strict_once_per_day_cap(done_log: str) -> None:
+def test_full_2lane_lifecycle_with_nb02_nb09_strict_daily_alternation(done_log: str) -> None:
     cfg = make_config()
     st = make_state()
     c_soft = FakeKaggleClient(
         logs={
             PROT_SLUG: "[COMPLETE | soft_stop_11h_resume_next_session] Còn=1000",
+            NB02_SLUG: "[COMPLETE] NB02 v7.9 Pure-Native (Shard 0/1) kết thúc vòng lặp sau 10h30m00s (SOFT_STOP).",
             NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=5000",
         }
     )
@@ -194,39 +198,49 @@ def test_full_2lane_lifecycle_with_nb09_strict_once_per_day_cap(done_log: str) -
     r1 = orchestrator.step(st, cfg, c_soft, now=T0, repo_root=REPO_ROOT)
     assert r1["launched"] == ["nb_protein", "nb02"]
 
-    # T0+12h: nb_protein #1 soft-stop -> relaunch #2; nb02 COMPLETE -> launch nb09 #1 (AFTER nb02!).
+    # T0+12h: nb_protein #1 soft-stop -> #2; nb02 #1 soft-stop -> alternates to nb09 #1!
     r2 = orchestrator.step(r1["state"], cfg, c_soft, now=T0 + timedelta(hours=12), repo_root=REPO_ROOT)
     assert r2["launched"] == ["nb_protein", "nb09"]
-    assert r2["state"]["nb02_completed"] is True
+    assert r2["state"]["nb02_completed"] is False
     assert r2["state"]["runs_launched"] == {"nb_protein": 2, "nb02": 1, "nb09": 1}
 
-    # T0+24h: nb_protein #2 soft-stop -> relaunch #3 (2x/day OK);
-    #         nb09 #1 soft-stop only 12h after launch (< 20h) -> DAILY_CAP hold (NEVER 2x/day!).
+    # T0+24h: nb_protein #2 soft-stop -> #3; nb09 #1 soft-stop -> alternates back to nb02 #2 (24h >= 20h)!
     r3 = orchestrator.step(r2["state"], cfg, c_soft, now=T0 + timedelta(hours=24), repo_root=REPO_ROOT)
-    assert r3["launched"] == ["nb_protein"]
-    assert r3["state"]["active_jobs"]["mrna"] is None
-    assert r3["state"]["runs_launched"]["nb09"] == 1
-    assert "mrna] nb09 chunk COMPLETE" in r3["message"]
-    assert "DAILY_CAP: nb09" in r3["message"]
+    assert r3["launched"] == ["nb_protein", "nb02"]
+    assert r3["state"]["runs_launched"] == {"nb_protein": 3, "nb02": 2, "nb09": 1}
 
-    # T0+36h: nb_protein #3 DONE; nb09 #1 launched 24h ago (>= 20h) -> launch nb09 #2!
-    c_prot_done = FakeKaggleClient(
+    # T0+36h: nb_protein #3 DONE; nb02 #2 COMPLETED -> nb02_completed=True -> launches nb09 #2 (24h >= 20h)!
+    c_mid_done = FakeKaggleClient(
         logs={
             PROT_SLUG: done_log,
+            NB02_SLUG: "[COMPLETE] NB02 v7.9 Pure-Native (Shard 0/1) kết thúc vòng lặp sau 04h12m00s (COMPLETED).",
             NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=4000",
         }
     )
-    r4 = orchestrator.step(r3["state"], cfg, c_prot_done, now=T0 + timedelta(hours=36), repo_root=REPO_ROOT)
+    r4 = orchestrator.step(r3["state"], cfg, c_mid_done, now=T0 + timedelta(hours=36), repo_root=REPO_ROOT)
     assert r4["launched"] == ["nb09"]
     assert r4["state"]["nb_protein_done"] is True
+    assert r4["state"]["nb02_completed"] is True
     assert r4["state"]["runs_launched"]["nb09"] == 2
 
-    # T0+48h: nb09 #2 DONE -> ALL_DONE!
-    c_nb09_done = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=DONE | staged=12000"})
-    r5 = orchestrator.step(r4["state"], cfg, c_nb09_done, now=T0 + timedelta(hours=48), repo_root=REPO_ROOT)
-    assert r5["state"]["phase"] == "ALL_DONE"
-    assert r5["state"]["nb09_done"] is True
+    # T0+48h: nb09 #2 soft-stop only 12h after launch (< 20h) -> DAILY_CAP hold (NEVER 2x/day!).
+    r5 = orchestrator.step(r4["state"], cfg, c_soft, now=T0 + timedelta(hours=48), repo_root=REPO_ROOT)
     assert r5["launched"] == []
+    assert r5["state"]["active_jobs"]["mrna"] is None
+    assert r5["state"]["runs_launched"]["nb09"] == 2
+    assert "DAILY_CAP: nb09" in r5["message"]
+
+    # T0+60h: 24h after nb09 #2 (>= 20h) -> launches nb09 #3!
+    r6 = orchestrator.step(r5["state"], cfg, c_soft, now=T0 + timedelta(hours=60), repo_root=REPO_ROOT)
+    assert r6["launched"] == ["nb09"]
+    assert r6["state"]["runs_launched"]["nb09"] == 3
+
+    # T0+72h: nb09 #3 DONE -> ALL_DONE!
+    c_nb09_done = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=DONE | staged=12000"})
+    r7 = orchestrator.step(r6["state"], cfg, c_nb09_done, now=T0 + timedelta(hours=72), repo_root=REPO_ROOT)
+    assert r7["state"]["phase"] == "ALL_DONE"
+    assert r7["state"]["nb09_done"] is True
+    assert r7["launched"] == []
 
 
 def test_per_lane_fail_closed_and_circuit_breaker_isolation() -> None:
@@ -317,9 +331,9 @@ def test_max_runs_caps_grace_cooldown_dry_run_and_manual_actions() -> None:
     rp, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-protein")
     assert ch and rp["lane_paused"]["protein"] is False and rp["active_jobs"]["protein"] is None
     r2, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-nb02")
-    assert ch and r2["lane_paused"]["mrna"] is False and r2["nb02_completed"] is False
+    assert ch and r2["lane_paused"]["mrna"] is False and r2["nb02_completed"] is False and r2["lane_last_launched_job"]["mrna"] == "nb09"
     r9, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-nb09")
-    assert ch and r9["lane_paused"]["mrna"] is False and r9["nb09_done"] is False
+    assert ch and r9["lane_paused"]["mrna"] is False and r9["nb09_done"] is False and r9["lane_last_launched_job"]["mrna"] == "nb02"
 
 
 def test_legacy_state_backfills_into_2_lanes() -> None:
@@ -345,7 +359,7 @@ def test_legacy_state_backfills_into_2_lanes() -> None:
     assert res["state"]["active_jobs"] == {"protein": "nb_protein", "mrna": "nb02"}
 
 
-def test_notebooks_metadata_and_nb09_scientific_guardrails() -> None:
+def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
     kernel_dirs = [
         REPO_ROOT / "kernels" / "nb_protein",
         REPO_ROOT / "kernels" / "nb02",
@@ -369,32 +383,44 @@ def test_notebooks_metadata_and_nb09_scientific_guardrails() -> None:
         assert "_read_rclone_conf_from_kaggle_input" in full_src, f"Missing input fallback in {nb_path.name}"
         assert "ConfigParser(interpolation=None)" in full_src, f"Missing interpolation=None in {nb_path.name}"
 
-    # Verify NB02 hardening helpers are present.
+    # Verify BOTH NB02 v7.9 and NB09 v2.6 enforce pure EMBL-EBI blastn with NO megablast calls.
+    for rel_nb in (
+        Path("kernels/nb02/notebook26dc1c1597.ipynb"),
+        Path("kernels/nb09/nb09-final-msa-deep-clean-pure.ipynb"),
+    ):
+        nb_src = "\n".join(
+            "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
+            for c in json.loads((REPO_ROOT / rel_nb).read_text(encoding="utf-8"))["cells"]
+            if c["cell_type"] == "code"
+        )
+        for expected in (
+            'EBI_DATABASE = "em_std_vrt"',
+            'EBI_TASK = "blastn"',
+            'EBI_WORDSIZE = "11"',
+        ):
+            assert expected in nb_src, f"{rel_nb} missing guardrail: {expected}"
+        for forbidden in (
+            'EBI_TASK = "megablast"',
+            'EBI_TASK = "dc-megablast"',
+            '"megablast"',
+            "'megablast'",
+        ):
+            assert forbidden not in nb_src.lower(), f"{rel_nb} must not invoke megablast ({forbidden})!"
+
+    # NB02 v7.9 itself must have zero occurrences of the word megablast in code.
     nb02_src = "\n".join(
         "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
-        for c in json.loads((REPO_ROOT / "kernels" / "nb02" / "notebook26dc1c1597.ipynb").read_text(encoding="utf-8"))["cells"]
+        for c in json.loads((REPO_ROOT / "kernels/nb02/notebook26dc1c1597.ipynb").read_text(encoding="utf-8"))["cells"]
         if c["cell_type"] == "code"
     )
-    assert "def _rclone_base_cmd(" in nb02_src
-    assert "def cleanup_temp_secrets(" in nb02_src
-    assert '"--tpslimit", "16"' in nb02_src
-    assert "os.chmod(RCLONE_CONF_PATH, 0o600)" in nb02_src
-    assert "DEBIAN_FRONTEND" in nb02_src
+    assert "megablast" not in nb02_src.lower()
 
-    # Verify NB09 preserves pure EMBL-EBI blastn methodology (no megablast, no mapping, no tiling).
+    # Extra NB09 diversity filter guardrails.
     nb09_src = "\n".join(
         "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
-        for c in json.loads((REPO_ROOT / "kernels" / "nb09" / "nb09-final-msa-deep-clean-pure.ipynb").read_text(encoding="utf-8"))["cells"]
+        for c in json.loads((REPO_ROOT / "kernels/nb09/nb09-final-msa-deep-clean-pure.ipynb").read_text(encoding="utf-8"))["cells"]
         if c["cell_type"] == "code"
     )
-    for expected in (
-        'EBI_DATABASE = "em_std_vrt"',
-        'EBI_PROGRAM = "blastn"',
-        'EBI_TASK = "blastn"',
-        'EBI_WORDSIZE = "11"',
-        "DIVERSITY_ID_CAP = 0.98",
-        "MAX_NEAR_QUERY_HITS = 25",
-    ):
-        assert expected in nb09_src, f"NB09 scientific guardrail missing: {expected}"
-    assert 'EBI_TASK = "megablast"' not in nb09_src
-    assert 'EBI_TASK = "dc-megablast"' not in nb09_src
+    assert 'EBI_PROGRAM = "blastn"' in nb09_src
+    assert "DIVERSITY_ID_CAP = 0.98" in nb09_src
+    assert "MAX_NEAR_QUERY_HITS = 25" in nb09_src

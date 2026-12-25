@@ -110,6 +110,7 @@ def normalize_status(raw: Any) -> str:
 def _ensure_state_maps(state: dict[str, Any]) -> None:
     active_jobs = state.setdefault("active_jobs", {})
     lane_last_launched = state.setdefault("lane_last_launched_utc", {})
+    lane_last_launched_job = state.setdefault("lane_last_launched_job", {})
     lane_last_finished = state.setdefault("lane_last_finished_utc", {})
     last_by_job = state.setdefault("last_launched_utc_by_job", {})
     runs = state.setdefault("runs_launched", {})
@@ -120,9 +121,12 @@ def _ensure_state_maps(state: dict[str, Any]) -> None:
     for lane in LANES:
         active_jobs.setdefault(lane, None)
         lane_last_launched.setdefault(lane, None)
+        lane_last_launched_job.setdefault(lane, None)
         lane_last_finished.setdefault(lane, None)
         lane_paused.setdefault(lane, False)
         lane_pause_reason.setdefault(lane, "")
+        if active_jobs.get(lane) and not lane_last_launched_job.get(lane):
+            lane_last_launched_job[lane] = active_jobs[lane]
 
     for name in MANAGED_JOBS:
         last_by_job.setdefault(name, None)
@@ -241,9 +245,16 @@ def _record_lane_error(
 def _next_job_for_lane(lane: str, state: dict[str, Any]) -> str | None:
     if lane == "protein":
         return None if state.get("nb_protein_done") else "nb_protein"
-    if not state.get("nb02_completed"):
+    nb02_rem = not state.get("nb02_completed")
+    nb09_rem = not state.get("nb09_done")
+    if nb02_rem and nb09_rem:
+        last_mrna = state.get("lane_last_launched_job", {}).get("mrna")
+        return "nb09" if last_mrna == "nb02" else "nb02"
+    if nb02_rem:
         return "nb02"
-    return None if state.get("nb09_done") else "nb09"
+    if nb09_rem:
+        return "nb09"
+    return None
 
 
 def _step_lane(
@@ -339,8 +350,21 @@ def _step_lane(
             else:
                 notes.append(f"nb_protein chunk COMPLETE ({log_note})")
         elif active_job == "nb02":
-            new_state["nb02_completed"] = True
-            notes.append("nb02 COMPLETE")
+            nb02_pattern = jobs["nb02"].get("done_log_regex")
+            if nb02_pattern:
+                is_done, log_note = _check_log_done(
+                    client,
+                    jobs["nb02"]["slug"],
+                    nb02_pattern,
+                )
+                if is_done:
+                    new_state["nb02_completed"] = True
+                    notes.append(f"nb02 DONE ({log_note})")
+                else:
+                    notes.append(f"nb02 chunk COMPLETE ({log_note})")
+            else:
+                new_state["nb02_completed"] = True
+                notes.append("nb02 COMPLETE")
         elif active_job == "nb09":
             is_done, log_note = _check_log_done(
                 client,
@@ -402,6 +426,7 @@ def _step_lane(
 
     new_runs = runs_launched + 1
     new_state["active_jobs"][lane] = next_job
+    new_state["lane_last_launched_job"][lane] = next_job
     new_state["lane_last_launched_utc"][lane] = now_iso
     new_state["last_launched_utc_by_job"][next_job] = now_iso
     new_state["runs_launched"][next_job] = new_runs
@@ -553,6 +578,7 @@ def apply_manual_action(
         new_state["phase"] = "PARALLEL_LANES"
         new_state["nb02_completed"] = False
         new_state["active_jobs"]["mrna"] = None
+        new_state["lane_last_launched_job"]["mrna"] = "nb09"
         new_state["lane_last_launched_utc"]["mrna"] = None
         new_state["last_launched_utc_by_job"]["nb02"] = None
         new_state["lane_paused"]["mrna"] = False
@@ -567,6 +593,7 @@ def apply_manual_action(
         new_state["phase"] = "PARALLEL_LANES"
         new_state["nb09_done"] = False
         new_state["active_jobs"]["mrna"] = None
+        new_state["lane_last_launched_job"]["mrna"] = "nb02"
         new_state["lane_last_launched_utc"]["mrna"] = None
         new_state["last_launched_utc_by_job"]["nb09"] = None
         new_state["lane_paused"]["mrna"] = False
@@ -593,6 +620,7 @@ def write_step_summary(
     runs = state.get("runs_launched", {})
     last_by_job = state.get("last_launched_utc_by_job", {})
     active = state.get("active_jobs", {})
+    last_job = state.get("lane_last_launched_job", {})
     lp = state.get("lane_paused", {})
     lpr = state.get("lane_pause_reason", {})
     lines = [
@@ -603,8 +631,8 @@ def write_step_summary(
         f"| Action | `{action}` |",
         f"| Phase | `{state.get('phase')}` |",
         f"| Global Paused | `{state.get('paused')}` (`{state.get('pause_reason') or '-'}`) |",
-        f"| Lane `protein` | active=`{active.get('protein')}`, paused=`{lp.get('protein')}` (`{lpr.get('protein') or '-'}`) |",
-        f"| Lane `mrna` (`nb02`↔`nb09`) | active=`{active.get('mrna')}`, paused=`{lp.get('mrna')}` (`{lpr.get('mrna') or '-'}`) |",
+        f"| Lane `protein` | active=`{active.get('protein')}`, last_job=`{last_job.get('protein')}`, paused=`{lp.get('protein')}` (`{lpr.get('protein') or '-'}`) |",
+        f"| Lane `mrna` (`nb02`↔`nb09`) | active=`{active.get('mrna')}`, last_job=`{last_job.get('mrna')}`, paused=`{lp.get('mrna')}` (`{lpr.get('mrna') or '-'}`) |",
         f"| `nb_protein` | `{statuses.get('nb_protein', 'N/A')}` (runs={runs.get('nb_protein', 0)}, done={state.get('nb_protein_done')}, last={last_by_job.get('nb_protein') or '-'}) |",
         f"| `nb02` | `{statuses.get('nb02', 'N/A')}` (runs={runs.get('nb02', 0)}, completed={state.get('nb02_completed')}, last={last_by_job.get('nb02') or '-'}) |",
         f"| `nb09` | `{statuses.get('nb09', 'N/A')}` (runs={runs.get('nb09', 0)}, done={state.get('nb09_done')}, last={last_by_job.get('nb09') or '-'}) |",
