@@ -291,6 +291,47 @@ def test_tpu_kernel_metadata_and_notebook_ast() -> None:
     assert "[EVOMRNA_V4_SCALING_ALL_DONE] status=DONE" in joined
     assert "--include\", \"v4_0_*/**" in joined
     assert "tlabtool-rclone-private-cfg" in joined
+    assert "msa_banks_bundle.tar" in joined
+    assert "05_msa_supp_viral_rna" in joined
+    assert "06_msa_supp_ncrna_rfam" in joined
+    assert "07_msa_supp_animal_nonhuman" in joined
     # Ensure no raw secrets are embedded
+    for forbidden in ("KGAT_", "GOCSPX-", "refresh_token", "client_secret", "1//0"):
+        assert forbidden not in joined
+
+
+def test_prebuild_tar_kernel_metadata_and_notebook_ast() -> None:
+    kdir = REPO_ROOT / "kernels" / "nb_evomrna_prebuild_tar"
+    meta = json.loads((kdir / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert meta["id"] == "tlabtool/evomrna-v4-cpu-prebuild-tar"
+    assert meta["enable_gpu"] is False
+    assert meta["enable_tpu"] is False
+    assert "tlabtool/tlabtool-rclone-private-cfg" in meta["dataset_sources"]
+
+    nb = json.loads((kdir / meta["code_file"]).read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 3
+
+    joined_parts = []
+    for idx, cell in enumerate(code_cells, start=1):
+        assert cell.get("outputs") == []
+        src = "".join(cell["source"]) if isinstance(cell["source"], list) else cell["source"]
+        ast.parse(src, filename=f"nb_prebuild_cell_{idx}.py")
+        joined_parts.append(src)
+
+    joined = "\n".join(joined_parts)
+    for token in (
+        "msa_banks_bundle.tar",
+        "02b_msa_nb09_pure_blastn_staging",
+        "05_msa_supp_viral_rna",
+        "06_msa_supp_ncrna_rfam",
+        "07_msa_supp_animal_nonhuman",
+        "build_or_update_delta_cache",
+        "13_EVOMRNA_TPU_PLATFORM_v4.0.0.zip",
+        "[EVOMRNA_V4_PREBUILD_DONE] status=DONE",
+        "tlabtool-rclone-private-cfg",
+    ):
+        assert token in joined
     for forbidden in ("KGAT_", "GOCSPX-", "refresh_token", "client_secret", "1//0"):
         assert forbidden not in joined
