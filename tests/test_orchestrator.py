@@ -364,6 +364,7 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
         REPO_ROOT / "kernels" / "nb_protein",
         REPO_ROOT / "kernels" / "nb02",
         REPO_ROOT / "kernels" / "nb09",
+        REPO_ROOT / "kernels" / "nb10",
     ]
     for kdir in kernel_dirs:
         meta = json.loads((kdir / "kernel-metadata.json").read_text(encoding="utf-8"))
@@ -394,7 +395,9 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
         "DIVERSITY_ID_CAP = 0.98",
         "MAX_NEAR_QUERY_HITS = 25",
         "MIN_HIT_Q_COV = 0.25",
+        "MIN_STAGE_VALID_DEPTH = 4",
         "MAX_HIT_AMBIG_FRAC = 0.05",
+        '"NEW_ZERO_HOMOLOGS"',
         "def load_frozen_splits(",
         "def select_diverse_hits(",
         "def select_and_merge_colinear_hsps_dp(",
@@ -419,7 +422,7 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
         ):
             assert forbidden not in nb_src.lower(), f"{rel_nb} must not invoke megablast ({forbidden})!"
 
-    # Verify NB02 v8.0 targets the >4,000 nt partition into unified staging + hard-reject log.
+    # Verify NB02 v8.0 targets the >4,000 nt partition into unified staging + hard-reject log + long timeout cap.
     nb02_src = "\n".join(
         "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
         for c in json.loads((REPO_ROOT / "kernels/nb02/notebook26dc1c1597.ipynb").read_text(encoding="utf-8"))["cells"]
@@ -430,5 +433,7 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
         "MIN_API_LEN_NT = 4001",
         "02b_msa_nb09_pure_blastn_staging",
         "nb02_v8_0_gt4000nt_ebi_hard_rejects.csv",
+        "JOB_TIMEOUT_LONG_SEC = 2700",
+        "MAX_TIMEOUT_RETRIES_LONG = 1",
     ):
         assert gt4k_marker in nb02_src, f"NB02 v8.0 missing marker: {gt4k_marker}"
