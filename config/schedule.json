@@ -1,0 +1,19 @@
+{
+  "jobs": {
+    "nb09": {
+      "slug": "tlabtool/nb09-final-msa-deep-clean-pure",
+      "folder": "kernels/nb09",
+      "done_log_regex": "\\[PHA 2 XONG\\]\\s+status=DONE"
+    },
+    "nb02": {
+      "slug": "tlabtool/notebook26dc1c1597",
+      "folder": "kernels/nb02",
+      "done_log_regex": null
+    }
+  },
+  "cooldown_minutes": 10,
+  "min_launch_interval_minutes": 20,
+  "launch_grace_minutes": 5,
+  "max_consecutive_errors": 2,
+  "max_nb09_runs": 20
+}

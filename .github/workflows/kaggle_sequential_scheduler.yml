@@ -1,0 +1,73 @@
+name: Kaggle Sequential Scheduler (tlabtool)
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Scheduler action to execute'
+        required: true
+        default: 'tick'
+        type: choice
+        options:
+          - tick
+          - dry-run
+          - pause
+          - resume
+          - reset-nb02
+          - reset-nb09
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kaggle-tlabtool-sequential
+  cancel-in-progress: false
+
+jobs:
+  orchestrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt
+
+      - name: Validate Kaggle secrets
+        if: ${{ (github.event.inputs.action || 'tick') == 'tick' || (github.event.inputs.action || 'tick') == 'dry-run' }}
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          if [ -z "$KAGGLE_USERNAME" ] || [ -z "$KAGGLE_KEY" ]; then
+            echo "::error::Missing KAGGLE_USERNAME or KAGGLE_KEY repository secret. Configure both in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Run sequential scheduler
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          python scripts/orchestrator.py --action "${{ github.event.inputs.action || 'tick' }}"
+
+      - name: Commit state update if changed
+        if: ${{ (github.event.inputs.action || 'tick') != 'dry-run' }}
+        run: |
+          if git diff --quiet state/queue_state.json; then
+            echo "No state changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/queue_state.json
+          git commit -m "chore(state): update scheduler state [skip ci]"
+          git push
