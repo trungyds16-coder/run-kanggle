@@ -93,12 +93,22 @@ def normalize_status(raw: Any) -> str:
     return text or "UNKNOWN"
 
 
+ACTIVE_PHASES = frozenset({"DAILY_SEQUENCE", "LOOP_PROTEIN", "RUN_NB02", "LOOP_NB09"})
+DEFAULT_MAX_RUNS = {"nb_protein": 30, "nb02": 2, "nb09": 90}
+
+
 def _ensure_state_maps(state: dict[str, Any]) -> None:
     runs = state.setdefault("runs_launched", {})
     errs = state.setdefault("consecutive_errors", {})
+    last_by_job = state.setdefault("last_launched_utc_by_job", {})
     for name in MANAGED_JOBS:
         runs.setdefault(name, 0)
         errs.setdefault(name, 0)
+        last_by_job.setdefault(name, None)
+    last_job = state.get("last_launched_job")
+    last_utc = state.get("last_launched_utc")
+    if last_job in MANAGED_JOBS and last_utc and not last_by_job.get(last_job):
+        last_by_job[last_job] = last_utc
 
 
 def _check_log_done(
@@ -137,6 +147,22 @@ def _cooldown_remaining_minutes(
         remaining = max(remaining, min_interval_min - elapsed_min)
 
     return max(0.0, remaining)
+
+
+def _job_interval_remaining_minutes(
+    job_name: str,
+    state: dict[str, Any],
+    config: dict[str, Any],
+    now: datetime,
+) -> float:
+    min_hours = float(config["jobs"][job_name].get("min_launch_interval_hours", 0))
+    if min_hours <= 0:
+        return 0.0
+    last_ts = parse_utc(state.get("last_launched_utc_by_job", {}).get(job_name))
+    if last_ts is None:
+        return 0.0
+    elapsed_min = (now - last_ts).total_seconds() / 60.0
+    return max(0.0, min_hours * 60.0 - elapsed_min)
 
 
 def _job_max_runs(jobs: dict[str, Any], job_name: str, default: int) -> int:
@@ -216,6 +242,23 @@ def _try_launch_job(
             "exit_code": 0,
         }
 
+    job_rem = _job_interval_remaining_minutes(job_name, new_state, config, current_time)
+    if job_rem > 0:
+        prefix = "; ".join(transition_notes)
+        cap_msg = (
+            f"DAILY_CAP: {job_name} waiting {job_rem / 60.0:.1f}h "
+            f"({job_rem:.0f}m) before next allowed run."
+        )
+        msg = f"{prefix}. {cap_msg}" if prefix else cap_msg
+        return {
+            "state": new_state,
+            "state_changed": state_changed,
+            "launched": None,
+            "statuses": statuses,
+            "message": msg,
+            "exit_code": 0,
+        }
+
     raw_folder = jobs[job_name]["folder"]
     folder = str((repo_root / raw_folder).resolve()) if repo_root is not None else raw_folder
     if not dry_run:
@@ -225,6 +268,7 @@ def _try_launch_job(
     new_state["active_job"] = job_name
     new_state["last_launched_job"] = job_name
     new_state["last_launched_utc"] = now_iso
+    new_state["last_launched_utc_by_job"][job_name] = now_iso
     new_state["runs_launched"][job_name] = new_runs
     new_state["last_action"] = (
         f"launched_{job_name}_run_{new_runs}"
@@ -350,138 +394,107 @@ def step(
     state_changed = False
     transition_notes: list[str] = []
 
-    # 4. State machine transitions (direct handoff allowed when cooldown_minutes == 0).
-    if phase == "LOOP_PROTEIN":
+    # 4. 2-track strict alternating daily sequence:
+    #    Track 1 (12h): nb_protein (until DONE)
+    #    Track 2 (12h): nb02 (once) -> nb09 (1x/day via min_launch_interval_hours)
+    if phase not in ACTIVE_PHASES:
+        new_state["paused"] = True
+        new_state["pause_reason"] = f"unknown_phase:{phase}"
+        return {
+            "state": new_state,
+            "state_changed": True,
+            "launched": None,
+            "statuses": statuses,
+            "message": f"FAIL-CLOSED: unknown phase '{phase}'. Paused.",
+            "exit_code": 1,
+        }
+
+    if active_job in MANAGED_JOBS:
+        st_active = statuses[active_job]
+        new_state["last_finished_utc"] = now_iso
+        new_state["active_job"] = None
+        if st_active != "COMPLETE":
+            return _record_error_and_maybe_pause(
+                new_state, active_job, st_active, max_errors, statuses
+            )
+        new_state["consecutive_errors"][active_job] = 0
+        state_changed = True
         if active_job == "nb_protein":
-            st_prot = statuses["nb_protein"]
-            new_state["last_finished_utc"] = now_iso
-            new_state["active_job"] = None
-            active_job = None
-            if st_prot == "COMPLETE":
-                new_state["consecutive_errors"]["nb_protein"] = 0
-                is_done, log_note = _check_log_done(
-                    client,
-                    jobs["nb_protein"]["slug"],
-                    jobs["nb_protein"].get("done_log_regex"),
-                )
-                state_changed = True
-                if is_done:
-                    new_state["nb_protein_done"] = True
-                    new_state["phase"] = "RUN_NB02" if not new_state.get("nb02_completed") else ("ALL_DONE" if new_state.get("nb09_done") else "LOOP_NB09")
-                    phase = new_state["phase"]
-                    new_state["last_action"] = f"nb_protein_done_to_{phase.lower()}"
-                    transition_notes.append(f"LOOP_PROTEIN -> {phase} (nb_protein COMPLETE, {log_note})")
-                    if phase == "ALL_DONE":
-                        return {
-                            "state": new_state,
-                            "state_changed": True,
-                            "launched": None,
-                            "statuses": statuses,
-                            "message": "; ".join(transition_notes),
-                            "exit_code": 0,
-                        }
-                else:
-                    new_state["last_action"] = "nb_protein_chunk_complete"
-                    transition_notes.append(f"nb_protein chunk COMPLETE ({log_note})")
-            else:
-                return _record_error_and_maybe_pause(
-                    new_state, "nb_protein", st_prot, max_errors, statuses
-                )
-
-        if phase == "LOOP_PROTEIN":
-            return _try_launch_job(
-                "nb_protein", new_state, config, client, current_time, now_iso,
-                statuses, dry_run, repo_root, state_changed, transition_notes,
-                default_max_runs=30,
+            is_done, log_note = _check_log_done(
+                client,
+                jobs["nb_protein"]["slug"],
+                jobs["nb_protein"].get("done_log_regex"),
             )
-
-    if phase == "RUN_NB02":
-        if active_job == "nb02":
-            st_nb02 = statuses["nb02"]
-            new_state["last_finished_utc"] = now_iso
-            new_state["active_job"] = None
-            active_job = None
-            if st_nb02 == "COMPLETE":
-                new_state["nb02_completed"] = True
-                new_state["consecutive_errors"]["nb02"] = 0
-                state_changed = True
-                if new_state.get("nb09_done"):
-                    new_state["phase"] = "ALL_DONE"
-                    new_state["last_action"] = "nb02_complete_all_done"
-                    return {
-                        "state": new_state,
-                        "state_changed": True,
-                        "launched": None,
-                        "statuses": statuses,
-                        "message": "RUN_NB02 -> ALL_DONE (nb02 COMPLETE and nb09 already DONE).",
-                        "exit_code": 0,
-                    }
-                new_state["phase"] = "LOOP_NB09"
-                phase = "LOOP_NB09"
-                new_state["last_action"] = "nb02_complete_queued_nb09"
-                transition_notes.append("RUN_NB02 -> LOOP_NB09 (nb02 COMPLETE)")
+            if is_done:
+                new_state["nb_protein_done"] = True
+                new_state["last_action"] = "nb_protein_done"
+                transition_notes.append(f"nb_protein DONE ({log_note})")
             else:
-                return _record_error_and_maybe_pause(
-                    new_state, "nb02", st_nb02, max_errors, statuses
-                )
-
-        if phase == "RUN_NB02":
-            return _try_launch_job(
-                "nb02", new_state, config, client, current_time, now_iso,
-                statuses, dry_run, repo_root, state_changed, transition_notes,
-                default_max_runs=2,
+                new_state["last_action"] = "nb_protein_chunk_complete"
+                transition_notes.append(f"nb_protein chunk COMPLETE ({log_note})")
+        elif active_job == "nb02":
+            new_state["nb02_completed"] = True
+            new_state["last_action"] = "nb02_complete"
+            transition_notes.append("nb02 COMPLETE")
+        elif active_job == "nb09":
+            is_done, log_note = _check_log_done(
+                client,
+                jobs["nb09"]["slug"],
+                jobs["nb09"].get("done_log_regex"),
             )
-
-    if phase == "LOOP_NB09":
-        if active_job == "nb09":
-            st_nb09 = statuses["nb09"]
-            new_state["last_finished_utc"] = now_iso
-            new_state["active_job"] = None
-            active_job = None
-            if st_nb09 == "COMPLETE":
-                new_state["consecutive_errors"]["nb09"] = 0
-                is_done, log_note = _check_log_done(
-                    client,
-                    jobs["nb09"]["slug"],
-                    jobs["nb09"].get("done_log_regex"),
-                )
-                state_changed = True
-                if is_done:
-                    new_state["nb09_done"] = True
-                    new_state["phase"] = "ALL_DONE"
-                    new_state["last_action"] = "nb09_reached_done"
-                    return {
-                        "state": new_state,
-                        "state_changed": True,
-                        "launched": None,
-                        "statuses": statuses,
-                        "message": f"LOOP_NB09 -> ALL_DONE (nb09 COMPLETE, {log_note}).",
-                        "exit_code": 0,
-                    }
+            if is_done:
+                new_state["nb09_done"] = True
+                new_state["last_action"] = "nb09_reached_done"
+                transition_notes.append(f"nb09 DONE ({log_note})")
+            else:
                 new_state["last_action"] = "nb09_chunk_complete"
                 transition_notes.append(f"nb09 chunk COMPLETE ({log_note})")
-            else:
-                return _record_error_and_maybe_pause(
-                    new_state, "nb09", st_nb09, max_errors, statuses
-                )
 
-        return _try_launch_job(
-            "nb09", new_state, config, client, current_time, now_iso,
-            statuses, dry_run, repo_root, state_changed, transition_notes,
-            default_max_runs=90,
-        )
+    if (
+        new_state.get("nb_protein_done")
+        and new_state.get("nb02_completed")
+        and new_state.get("nb09_done")
+    ):
+        new_state["phase"] = "ALL_DONE"
+        new_state["last_action"] = "all_done"
+        prefix = f"{'; '.join(transition_notes)}. " if transition_notes else ""
+        return {
+            "state": new_state,
+            "state_changed": True,
+            "launched": None,
+            "statuses": statuses,
+            "message": f"{prefix}ALL_DONE (nb_protein, nb02, nb09 all finished).",
+            "exit_code": 0,
+        }
 
-    # Unknown phase: fail closed.
-    new_state["paused"] = True
-    new_state["pause_reason"] = f"unknown_phase:{phase}"
-    return {
-        "state": new_state,
-        "state_changed": True,
-        "launched": None,
-        "statuses": statuses,
-        "message": f"FAIL-CLOSED: unknown phase '{phase}'. Paused.",
-        "exit_code": 1,
-    }
+    track1 = None if new_state.get("nb_protein_done") else "nb_protein"
+    track2 = (
+        "nb02"
+        if not new_state.get("nb02_completed")
+        else (None if new_state.get("nb09_done") else "nb09")
+    )
+    last_job = new_state.get("last_launched_job")
+    if track1 is not None and track2 is not None:
+        next_job = track2 if last_job == "nb_protein" else track1
+    else:
+        next_job = track1 or track2
+
+    assert next_job is not None
+    new_state["phase"] = "DAILY_SEQUENCE"
+    return _try_launch_job(
+        next_job,
+        new_state,
+        config,
+        client,
+        current_time,
+        now_iso,
+        statuses,
+        dry_run,
+        repo_root,
+        state_changed,
+        transition_notes,
+        default_max_runs=DEFAULT_MAX_RUNS[next_job],
+    )
 
 
 def apply_manual_action(
@@ -507,34 +520,40 @@ def apply_manual_action(
         return new_state, True, "Scheduler resumed and consecutive error counters reset."
 
     if action == "reset-protein":
-        new_state["phase"] = "LOOP_PROTEIN"
+        new_state["phase"] = "DAILY_SEQUENCE"
         new_state["nb_protein_done"] = False
         new_state["active_job"] = None
+        new_state["last_launched_job"] = "nb09"
+        new_state["last_launched_utc_by_job"]["nb_protein"] = None
         new_state["paused"] = False
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb_protein"] = 0
         new_state["last_action"] = "manual_reset_protein"
-        return new_state, True, "Reset state to LOOP_PROTEIN (respecting mutex and min launch interval)."
+        return new_state, True, "Reset to DAILY_SEQUENCE targeting nb_protein next (respecting mutex and min launch interval)."
 
     if action == "reset-nb02":
-        new_state["phase"] = "RUN_NB02"
+        new_state["phase"] = "DAILY_SEQUENCE"
         new_state["nb02_completed"] = False
         new_state["active_job"] = None
+        new_state["last_launched_job"] = "nb_protein"
+        new_state["last_launched_utc_by_job"]["nb02"] = None
         new_state["paused"] = False
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb02"] = 0
         new_state["last_action"] = "manual_reset_nb02"
-        return new_state, True, "Reset state to RUN_NB02 (respecting mutex and min launch interval)."
+        return new_state, True, "Reset to DAILY_SEQUENCE targeting nb02 next (respecting mutex and min launch interval)."
 
     if action == "reset-nb09":
-        new_state["phase"] = "LOOP_NB09"
+        new_state["phase"] = "DAILY_SEQUENCE"
         new_state["nb09_done"] = False
         new_state["active_job"] = None
+        new_state["last_launched_job"] = "nb_protein"
+        new_state["last_launched_utc_by_job"]["nb09"] = None
         new_state["paused"] = False
         new_state["pause_reason"] = ""
         new_state["consecutive_errors"]["nb09"] = 0
         new_state["last_action"] = "manual_reset_nb09"
-        return new_state, True, "Reset state to LOOP_NB09 (respecting mutex and min launch interval)."
+        return new_state, True, "Reset to DAILY_SEQUENCE targeting nb09 next (respecting mutex and min launch interval)."
 
     raise ValueError(f"Unsupported manual action: {action}")
 
@@ -550,6 +569,7 @@ def write_step_summary(
     if not summary_path:
         return
     runs = state.get("runs_launched", {})
+    last_by_job = state.get("last_launched_utc_by_job", {})
     lines = [
         "### Kaggle Sequential Scheduler Summary",
         "",
@@ -558,9 +578,10 @@ def write_step_summary(
         f"| Action | `{action}` |",
         f"| Phase | `{state.get('phase')}` |",
         f"| Active Job | `{state.get('active_job')}` |",
-        f"| `nb_protein` | `{statuses.get('nb_protein', 'N/A')}` (runs={runs.get('nb_protein', 0)}, done={state.get('nb_protein_done')}) |",
-        f"| `nb02` | `{statuses.get('nb02', 'N/A')}` (runs={runs.get('nb02', 0)}, completed={state.get('nb02_completed')}) |",
-        f"| `nb09` | `{statuses.get('nb09', 'N/A')}` (runs={runs.get('nb09', 0)}, done={state.get('nb09_done')}) |",
+        f"| Last Launched Job | `{state.get('last_launched_job')}` |",
+        f"| `nb_protein` | `{statuses.get('nb_protein', 'N/A')}` (runs={runs.get('nb_protein', 0)}, done={state.get('nb_protein_done')}, last={last_by_job.get('nb_protein') or '-'}) |",
+        f"| `nb02` | `{statuses.get('nb02', 'N/A')}` (runs={runs.get('nb02', 0)}, completed={state.get('nb02_completed')}, last={last_by_job.get('nb02') or '-'}) |",
+        f"| `nb09` | `{statuses.get('nb09', 'N/A')}` (runs={runs.get('nb09', 0)}, done={state.get('nb09_done')}, last={last_by_job.get('nb09') or '-'}) |",
         f"| Paused | `{state.get('paused')}` (`{state.get('pause_reason') or '-'}`) |",
         f"| State Changed | `{state_changed}` |",
         f"| Message | {message} |",

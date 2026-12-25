@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import copy
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +18,7 @@ import orchestrator  # noqa: E402
 PROT_SLUG = "tlabtool/notebookb1de757e8c"
 NB02_SLUG = "tlabtool/notebook26dc1c1597"
 NB09_SLUG = "tlabtool/nb09-final-msa-deep-clean-pure"
+RCLONE_DATASET = "tlabtool/tlabtool-rclone-private-cfg"
 
 
 class FakeKaggleClient:
@@ -55,18 +58,21 @@ def make_config() -> dict:
                 "folder": "kernels/nb_protein",
                 "done_log_regex": r"(\[DONE\]\s+Toàn bộ kho FULL Human Swiss-Prot|\[COMPLETE\s*\|\s*completed\])",
                 "max_runs": 30,
+                "min_launch_interval_hours": 11,
             },
             "nb02": {
                 "slug": NB02_SLUG,
                 "folder": "kernels/nb02",
                 "done_log_regex": None,
                 "max_runs": 2,
+                "min_launch_interval_hours": 0,
             },
             "nb09": {
                 "slug": NB09_SLUG,
                 "folder": "kernels/nb09",
                 "done_log_regex": r"\[PHA 2 XONG\]\s+status=DONE",
                 "max_runs": 90,
+                "min_launch_interval_hours": 20,
             },
         },
         "cooldown_minutes": 0,
@@ -78,13 +84,18 @@ def make_config() -> dict:
 
 def make_state(**overrides) -> dict:
     base = {
-        "phase": "LOOP_PROTEIN",
+        "phase": "DAILY_SEQUENCE",
         "nb_protein_done": False,
         "nb02_completed": False,
         "nb09_done": False,
         "active_job": None,
         "last_launched_job": None,
         "last_launched_utc": None,
+        "last_launched_utc_by_job": {
+            "nb_protein": None,
+            "nb02": None,
+            "nb09": None,
+        },
         "last_finished_utc": None,
         "runs_launched": {"nb_protein": 0, "nb02": 0, "nb09": 0},
         "consecutive_errors": {"nb_protein": 0, "nb02": 0, "nb09": 0},
@@ -141,74 +152,104 @@ def test_fail_closed_on_status_api_error() -> None:
         "[COMPLETE | completed] Mới=42 | Uploaded=42 | Còn=0",
     ],
 )
-def test_full_3nb_pipeline_protein_to_nb02_to_nb09_to_all_done(done_log: str) -> None:
+def test_full_alternating_daily_sequence_and_nb09_once_per_day_cap(done_log: str) -> None:
     cfg = make_config()
     st = make_state()
 
-    # 1. Launch nb_protein run #1.
-    c_soft_prot = FakeKaggleClient(logs={PROT_SLUG: "[COMPLETE | soft_stop_11h_resume_next_session] Còn=1000"})
-    r1 = orchestrator.step(st, cfg, c_soft_prot, now=T0, repo_root=REPO_ROOT)
+    # T0: Launch nb_protein #1 (Track 1).
+    c_soft = FakeKaggleClient(
+        logs={
+            PROT_SLUG: "[COMPLETE | soft_stop_11h_resume_next_session] Còn=1000",
+            NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=5000",
+        }
+    )
+    r1 = orchestrator.step(st, cfg, c_soft, now=T0, repo_root=REPO_ROOT)
     assert r1["launched"] == "nb_protein"
     assert r1["state"]["runs_launched"]["nb_protein"] == 1
-    assert c_soft_prot.pushed[0].endswith(str(Path("kernels/nb_protein")))
+    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb_protein")))
 
-    # 2. nb_protein soft-stop -> relaunch run #2 on same tick.
-    r2 = orchestrator.step(r1["state"], cfg, c_soft_prot, now=T0 + timedelta(hours=12), repo_root=REPO_ROOT)
-    assert r2["launched"] == "nb_protein"
-    assert r2["state"]["phase"] == "LOOP_PROTEIN"
-    assert r2["state"]["runs_launched"]["nb_protein"] == 2
+    # T0+12h: nb_protein #1 soft-stop -> Track 2 launches nb02 (NEVER nb09 before nb02!).
+    r2 = orchestrator.step(r1["state"], cfg, c_soft, now=T0 + timedelta(hours=12), repo_root=REPO_ROOT)
+    assert r2["launched"] == "nb02"
+    assert r2["state"]["nb02_completed"] is False
+    assert r2["state"]["runs_launched"]["nb02"] == 1
+    assert r2["state"]["runs_launched"]["nb09"] == 0
+    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb02")))
 
-    # 3. nb_protein DONE -> hand off directly to nb02 on same tick.
-    c_done_prot = FakeKaggleClient(logs={PROT_SLUG: done_log})
-    r3 = orchestrator.step(r2["state"], cfg, c_done_prot, now=T0 + timedelta(hours=24), repo_root=REPO_ROOT)
-    assert r3["launched"] == "nb02"
-    assert r3["state"]["nb_protein_done"] is True
-    assert r3["state"]["phase"] == "RUN_NB02"
-    assert r3["state"]["runs_launched"]["nb02"] == 1
-    assert c_done_prot.pushed[0].endswith(str(Path("kernels/nb02")))
+    # T0+24h: nb02 COMPLETE -> Track 1 launches nb_protein #2.
+    r3 = orchestrator.step(r2["state"], cfg, c_soft, now=T0 + timedelta(hours=24), repo_root=REPO_ROOT)
+    assert r3["launched"] == "nb_protein"
+    assert r3["state"]["nb02_completed"] is True
+    assert r3["state"]["runs_launched"]["nb_protein"] == 2
+    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb_protein")))
 
-    # 4. nb02 COMPLETE -> hand off directly to nb09 run #1 on same tick.
-    c_soft_nb09 = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=5000"})
-    r4 = orchestrator.step(r3["state"], cfg, c_soft_nb09, now=T0 + timedelta(hours=36), repo_root=REPO_ROOT)
+    # T0+36h: nb_protein #2 soft-stop -> Track 2 launches nb09 #1 (strictly AFTER nb02!).
+    r4 = orchestrator.step(r3["state"], cfg, c_soft, now=T0 + timedelta(hours=36), repo_root=REPO_ROOT)
     assert r4["launched"] == "nb09"
-    assert r4["state"]["nb02_completed"] is True
-    assert r4["state"]["phase"] == "LOOP_NB09"
     assert r4["state"]["runs_launched"]["nb09"] == 1
-    assert c_soft_nb09.pushed[0].endswith(str(Path("kernels/nb09")))
+    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb09")))
 
-    # 5. nb09 SOFT_STOP -> relaunch nb09 run #2.
-    r5 = orchestrator.step(r4["state"], cfg, c_soft_nb09, now=T0 + timedelta(hours=48), repo_root=REPO_ROOT)
-    assert r5["launched"] == "nb09"
-    assert r5["state"]["runs_launched"]["nb09"] == 2
+    # T0+48h: nb09 #1 soft-stop -> Track 1 launches nb_protein #3.
+    r5 = orchestrator.step(r4["state"], cfg, c_soft, now=T0 + timedelta(hours=48), repo_root=REPO_ROOT)
+    assert r5["launched"] == "nb_protein"
+    assert r5["state"]["runs_launched"]["nb_protein"] == 3
+    assert c_soft.pushed[-1].endswith(str(Path("kernels/nb_protein")))
 
-    # 6. nb09 DONE -> ALL_DONE, zero push.
-    c_done_nb09 = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=DONE | staged=12000"})
-    r6 = orchestrator.step(r5["state"], cfg, c_done_nb09, now=T0 + timedelta(hours=60), repo_root=REPO_ROOT)
-    assert r6["state"]["phase"] == "ALL_DONE"
-    assert r6["state"]["nb09_done"] is True
-    assert r6["launched"] is None
-    assert c_done_nb09.pushed == []
+    # T0+60h: nb_protein #3 DONE -> nb_protein_done=True -> launches nb09 #2 (24h after nb09 #1 >= 20h).
+    c_prot_done = FakeKaggleClient(
+        logs={
+            PROT_SLUG: done_log,
+            NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=4000",
+        }
+    )
+    r6 = orchestrator.step(r5["state"], cfg, c_prot_done, now=T0 + timedelta(hours=60), repo_root=REPO_ROOT)
+    assert r6["launched"] == "nb09"
+    assert r6["state"]["nb_protein_done"] is True
+    assert r6["state"]["runs_launched"]["nb09"] == 2
+    assert c_prot_done.pushed[-1].endswith(str(Path("kernels/nb09")))
+
+    # T0+72h: nb09 #2 soft-stop only 12h after launch (< 20h cap) -> DAILY_CAP hold (NEVER 2x/day!).
+    c_cap = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=3000"})
+    r7 = orchestrator.step(r6["state"], cfg, c_cap, now=T0 + timedelta(hours=72), repo_root=REPO_ROOT)
+    assert r7["exit_code"] == 0
+    assert r7["launched"] is None
+    assert r7["state"]["active_job"] is None
+    assert r7["state"]["runs_launched"]["nb09"] == 2
+    assert "DAILY_CAP: nb09" in r7["message"]
+    assert c_cap.pushed == []
+
+    # T0+84h: 24h after nb09 #2 launched (>= 20h) -> launches nb09 #3.
+    r8 = orchestrator.step(r7["state"], cfg, c_cap, now=T0 + timedelta(hours=84), repo_root=REPO_ROOT)
+    assert r8["launched"] == "nb09"
+    assert r8["state"]["runs_launched"]["nb09"] == 3
+    assert c_cap.pushed[-1].endswith(str(Path("kernels/nb09")))
+
+    # T0+96h: nb09 #3 DONE -> ALL_DONE, zero push.
+    c_all_done = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=DONE | staged=12000"})
+    r9 = orchestrator.step(r8["state"], cfg, c_all_done, now=T0 + timedelta(hours=96), repo_root=REPO_ROOT)
+    assert r9["state"]["phase"] == "ALL_DONE"
+    assert r9["state"]["nb09_done"] is True
+    assert r9["launched"] is None
+    assert c_all_done.pushed == []
 
 
 @pytest.mark.parametrize(
-    "phase,job_name,err_status",
+    "job_name,err_status",
     [
-        ("LOOP_PROTEIN", "nb_protein", "ERROR"),
-        ("RUN_NB02", "nb02", "CANCEL_ACKNOWLEDGED"),
-        ("LOOP_NB09", "nb09", "ERROR"),
+        ("nb_protein", "ERROR"),
+        ("nb02", "CANCEL_ACKNOWLEDGED"),
+        ("nb09", "ERROR"),
     ],
 )
-def test_immediate_pause_on_first_error_for_all_3_jobs(phase: str, job_name: str, err_status: str) -> None:
+def test_immediate_pause_on_first_error_for_all_3_jobs(job_name: str, err_status: str) -> None:
     cfg = make_config()
     st = make_state(
-        phase=phase,
         active_job=job_name,
         last_launched_job=job_name,
         last_launched_utc="2026-12-25T11:00:00Z",
     )
     statuses = {PROT_SLUG: "COMPLETE", NB02_SLUG: "COMPLETE", NB09_SLUG: "COMPLETE"}
-    slug = cfg["jobs"][job_name]["slug"]
-    statuses[slug] = err_status
+    statuses[cfg["jobs"][job_name]["slug"]] = err_status
     client = FakeKaggleClient(statuses)
 
     res = orchestrator.step(st, cfg, client, now=T0)
@@ -223,14 +264,17 @@ def test_max_runs_caps_for_protein_and_nb09() -> None:
     cfg = make_config()
     client = FakeKaggleClient()
 
-    st_prot = make_state(phase="LOOP_PROTEIN", runs_launched={"nb_protein": 30, "nb02": 0, "nb09": 0})
+    st_prot = make_state(
+        nb02_completed=True,
+        nb09_done=True,
+        runs_launched={"nb_protein": 30, "nb02": 1, "nb09": 10},
+    )
     r1 = orchestrator.step(st_prot, cfg, client, now=T0)
     assert r1["launched"] is None
     assert r1["state"]["paused"] is True
     assert r1["state"]["pause_reason"] == "nb_protein_max_runs_reached"
 
     st_nb09 = make_state(
-        phase="LOOP_NB09",
         nb_protein_done=True,
         nb02_completed=True,
         runs_launched={"nb_protein": 10, "nb02": 1, "nb09": 90},
@@ -278,8 +322,87 @@ def test_grace_min_interval_dry_run_and_manual_actions() -> None:
     assert resumed["consecutive_errors"] == {"nb_protein": 0, "nb02": 0, "nb09": 0}
 
     rp, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-protein")
-    assert ch and rp["phase"] == "LOOP_PROTEIN" and rp["paused"] is False
+    assert ch and rp["phase"] == "DAILY_SEQUENCE" and rp["last_launched_job"] == "nb09" and rp["paused"] is False
     r2, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-nb02")
-    assert ch and r2["phase"] == "RUN_NB02" and r2["nb02_completed"] is False
+    assert ch and r2["phase"] == "DAILY_SEQUENCE" and r2["last_launched_job"] == "nb_protein" and r2["nb02_completed"] is False
     r9, ch, _ = orchestrator.apply_manual_action(copy.deepcopy(paused), "reset-nb09")
-    assert ch and r9["phase"] == "LOOP_NB09" and r9["nb09_done"] is False
+    assert ch and r9["phase"] == "DAILY_SEQUENCE" and r9["last_launched_job"] == "nb_protein" and r9["nb09_done"] is False
+
+
+def test_legacy_state_backfills_last_launched_utc_by_job() -> None:
+    cfg = make_config()
+    st_legacy = {
+        "phase": "LOOP_NB09",
+        "nb_protein_done": True,
+        "nb02_completed": True,
+        "nb09_done": False,
+        "active_job": "nb09",
+        "last_launched_job": "nb09",
+        "last_launched_utc": "2026-12-25T00:00:00Z",
+        "last_finished_utc": None,
+        "runs_launched": {"nb_protein": 5, "nb02": 1, "nb09": 1},
+        "consecutive_errors": {"nb_protein": 0, "nb02": 0, "nb09": 0},
+        "paused": False,
+        "pause_reason": "",
+        "last_action": "legacy",
+    }
+    c_soft = FakeKaggleClient(logs={NB09_SLUG: "[PHA 2 XONG] status=SOFT_STOP | remaining=100"})
+    res = orchestrator.step(st_legacy, cfg, c_soft, now=T0)  # 12h after nb09 launch
+    assert res["launched"] is None
+    assert "DAILY_CAP: nb09" in res["message"]
+    assert res["state"]["last_launched_utc_by_job"]["nb09"] == "2026-12-25T00:00:00Z"
+
+
+def test_notebooks_metadata_and_nb09_scientific_guardrails() -> None:
+    kernel_dirs = [
+        REPO_ROOT / "kernels" / "nb_protein",
+        REPO_ROOT / "kernels" / "nb02",
+        REPO_ROOT / "kernels" / "nb09",
+    ]
+    for kdir in kernel_dirs:
+        meta = json.loads((kdir / "kernel-metadata.json").read_text(encoding="utf-8"))
+        assert RCLONE_DATASET in meta["dataset_sources"], f"Missing rclone dataset in {kdir.name}"
+        assert meta["enable_internet"] is True, f"Internet disabled in {kdir.name}"
+
+        nb_path = kdir / meta["code_file"]
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_src_parts: list[str] = []
+        for idx, cell in enumerate(nb["cells"]):
+            if cell["cell_type"] != "code":
+                continue
+            src = "".join(cell["source"]) if isinstance(cell["source"], list) else cell["source"]
+            ast.parse(src, filename=f"{nb_path.name}#cell{idx}")
+            code_src_parts.append(src)
+        full_src = "\n".join(code_src_parts)
+        assert "_read_rclone_conf_from_kaggle_input" in full_src, f"Missing input fallback in {nb_path.name}"
+        assert "ConfigParser(interpolation=None)" in full_src, f"Missing interpolation=None in {nb_path.name}"
+
+    # Verify NB02 hardening helpers are present.
+    nb02_src = "\n".join(
+        "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
+        for c in json.loads((REPO_ROOT / "kernels" / "nb02" / "notebook26dc1c1597.ipynb").read_text(encoding="utf-8"))["cells"]
+        if c["cell_type"] == "code"
+    )
+    assert "def _rclone_base_cmd(" in nb02_src
+    assert "def cleanup_temp_secrets(" in nb02_src
+    assert '"--tpslimit", "16"' in nb02_src
+    assert "os.chmod(RCLONE_CONF_PATH, 0o600)" in nb02_src
+    assert "DEBIAN_FRONTEND" in nb02_src
+
+    # Verify NB09 preserves pure EMBL-EBI blastn methodology (no megablast, no mapping, no tiling).
+    nb09_src = "\n".join(
+        "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
+        for c in json.loads((REPO_ROOT / "kernels" / "nb09" / "nb09-final-msa-deep-clean-pure.ipynb").read_text(encoding="utf-8"))["cells"]
+        if c["cell_type"] == "code"
+    )
+    for expected in (
+        'EBI_DATABASE = "em_std_vrt"',
+        'EBI_PROGRAM = "blastn"',
+        'EBI_TASK = "blastn"',
+        'EBI_WORDSIZE = "11"',
+        "DIVERSITY_ID_CAP = 0.98",
+        "MAX_NEAR_QUERY_HITS = 25",
+    ):
+        assert expected in nb09_src, f"NB09 scientific guardrail missing: {expected}"
+    assert 'EBI_TASK = "megablast"' not in nb09_src
+    assert 'EBI_TASK = "dc-megablast"' not in nb09_src

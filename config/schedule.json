@@ -4,19 +4,22 @@
       "slug": "tlabtool/notebookb1de757e8c",
       "folder": "kernels/nb_protein",
       "done_log_regex": "(\\[DONE\\]\\s+Toàn bộ kho FULL Human Swiss-Prot|\\[COMPLETE\\s*\\|\\s*completed\\])",
-      "max_runs": 30
+      "max_runs": 30,
+      "min_launch_interval_hours": 11
     },
     "nb02": {
       "slug": "tlabtool/notebook26dc1c1597",
       "folder": "kernels/nb02",
       "done_log_regex": null,
-      "max_runs": 2
+      "max_runs": 2,
+      "min_launch_interval_hours": 0
     },
     "nb09": {
       "slug": "tlabtool/nb09-final-msa-deep-clean-pure",
       "folder": "kernels/nb09",
       "done_log_regex": "\\[PHA 2 XONG\\]\\s+status=DONE",
-      "max_runs": 90
+      "max_runs": 90,
+      "min_launch_interval_hours": 20
     }
   },
   "cooldown_minutes": 0,

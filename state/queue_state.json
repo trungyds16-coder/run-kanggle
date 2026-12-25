@@ -1,11 +1,16 @@
 {
-  "phase": "LOOP_PROTEIN",
+  "phase": "DAILY_SEQUENCE",
   "nb_protein_done": false,
   "nb02_completed": false,
   "nb09_done": false,
   "active_job": "nb_protein",
   "last_launched_job": "nb_protein",
   "last_launched_utc": "2026-12-25T13:03:03Z",
+  "last_launched_utc_by_job": {
+    "nb_protein": "2026-12-25T13:03:03Z",
+    "nb02": null,
+    "nb09": null
+  },
   "last_finished_utc": null,
   "runs_launched": {
     "nb_protein": 1,
