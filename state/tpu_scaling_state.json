@@ -1,13 +1,13 @@
 {
   "all_done": false,
-  "active": false,
-  "runs_launched": 0,
+  "active": true,
+  "runs_launched": 1,
   "completed_sessions": 0,
   "queue_cancels": 0,
   "consecutive_errors": 0,
-  "last_launched_utc": null,
+  "last_launched_utc": "2026-12-26T05:38:15Z",
   "last_finished_utc": null,
   "paused": false,
   "pause_reason": "",
-  "last_action": "initialized_long_horizon_offpeak_tpu_scaling"
+  "last_action": "launched_tpu_scaling"
 }
