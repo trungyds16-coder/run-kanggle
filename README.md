@@ -1,6 +1,6 @@
 # run-kanggle — 2-Lane Kaggle Scheduler (`tlabtool`)
 
-Low-frequency fire-and-exit GitHub Actions scheduler managing **3 CPU notebooks** in **2 independent lanes** on Kaggle account `tlabtool` (**2 ticks/day**: `30 */12 * * *` = 00:30 & 12:30 UTC / 07:30 & 19:30 UTC+7, ~15–22s per check then exits immediately).
+Low-frequency fire-and-exit GitHub Actions scheduler managing **3 CPU notebooks** in **2 independent lanes** on Kaggle account `tlabtool` (**2 ticks/day**: `23 */12 * * *` = 00:23 & 12:23 UTC / 07:23 & 19:23 UTC+7, ~15–22s per check then exits immediately).
 
 ## Full 100% Coverage of EvoMRNA Human MANE 20K (`19,606` mRNAs)
 
@@ -14,7 +14,7 @@ All 3 kernels attach the **private** Kaggle dataset `tlabtool/tlabtool-rclone-pr
 
 `12,935` (`NB09 v2.6`) + `6,551` (`NB02 v8.0`) + `120` (already `CLEAN_DEEP`) = **`19,606 / 19,606` (100.0%)**, all writing cleanly to `02b_msa_nb09_pure_blastn_staging/`.
 
-## 2 Independent Lanes (`30 */12 * * *`)
+## 2 Independent Lanes (`23 */12 * * *`)
 
 ```text
 Lane 1 (protein):  nb_protein (11h chunks, 2x/day, self-mutex only)  ─────────▶ DONE
@@ -55,7 +55,7 @@ python scripts/orchestrator.py --action dry-run
 
 ## Off-Peak Kaggle TPU Scaling Scheduler (EvoMRNA v4.0.0)
 
-Completely isolated workflow (`.github/workflows/kaggle_tpu_scaling_scheduler.yml`) targeting Kaggle's global TPU off-peak trough (**`03:00–09:59 UTC` = `10:00–16:59 UTC+7`**, **2 probes/day** at **`03:30` & `08:30 UTC`** = **`10:30` & `15:30 UTC+7`**).
+Completely isolated workflow (`.github/workflows/kaggle_tpu_scaling_scheduler.yml`) targeting Kaggle's global TPU off-peak trough (**`03:00–09:59 UTC` = `10:00–16:59 UTC+7`**, **2 probes/day** at **`03:23` & `08:23 UTC`** = **`10:23` & `15:23 UTC+7`**, cron `23 3,8 * * *`).
 
 - **Kernel**: `tlabtool/evomrna-v4-tpu-scaling-law` (`TpuV5E8`, private dataset `tlabtool/tlabtool-rclone-private-cfg` attached)
 - **Scaling Ladder**: `12M → 28M → 50M → 91M` (`02_configs/v4_0_*_boltzmann_jepa.yaml`), isolated output in `05_runs/v4_0_*`

@@ -2,7 +2,7 @@ name: Kaggle Sequential Scheduler (tlabtool)
 
 on:
   schedule:
-    - cron: '30 */12 * * *'
+    - cron: '23 */12 * * *'
   push:
     branches:
       - main

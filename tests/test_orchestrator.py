@@ -437,3 +437,20 @@ def test_notebooks_metadata_and_pure_blastn_scientific_guardrails() -> None:
         "MAX_TIMEOUT_RETRIES_LONG = 1",
     ):
         assert gt4k_marker in nb02_src, f"NB02 v8.0 missing marker: {gt4k_marker}"
+
+    # Verify both NB02 and NB09 guard against silent EBI ConnectionResetError submit loops.
+    for rel_nb in (
+        "kernels/nb02/notebook26dc1c1597.ipynb",
+        "kernels/nb09/nb09-final-msa-deep-clean-pure.ipynb",
+    ):
+        src_nb = "\n".join(
+            "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
+            for c in json.loads((REPO_ROOT / rel_nb).read_text(encoding="utf-8"))["cells"]
+            if c["cell_type"] == "code"
+        )
+        for guard_tok in (
+            "submit_attempts_now",
+            "consec_submit_conn_err",
+            "[EBI IP-BLOCK SOFT-STOP]",
+        ):
+            assert guard_tok in src_nb, f"{rel_nb} missing EBI submit guard: {guard_tok}"
