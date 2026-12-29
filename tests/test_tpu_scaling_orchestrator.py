@@ -59,7 +59,7 @@ def _state(**overrides: Any) -> dict[str, Any]:
 
 def test_off_peak_hold_vs_launch_window() -> None:
     cfg = _cfg()
-    assert cfg["off_peak_utc_hours"] == [3, 4, 5, 6, 7, 8, 9]
+    assert cfg["off_peak_utc_hours"] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     assert cfg["job"]["max_runs"] == 60
     assert cfg["job"]["max_completed_sessions"] == 10
     client = FakeKaggleClient(status="COMPLETE")
@@ -80,6 +80,13 @@ def test_off_peak_hold_vs_launch_window() -> None:
     assert r_go["state"]["active"] is True
     assert r_go["state"]["runs_launched"] == 1
     assert len(client.pushed) == 1
+
+    # Delayed cron timestamp observed on Dec 29 (11:22 UTC) -> still launches when idle
+    r_delayed = tpu.step_tpu(
+        _state(), cfg, client, now=datetime(2026, 12, 29, 11, 22, tzinfo=timezone.utc), repo_root=REPO_ROOT
+    )
+    assert r_delayed["launched"] is True
+    assert len(client.pushed) == 2
 
 
 def test_launch_now_bypasses_off_peak_but_respects_mutex_and_done() -> None:
@@ -295,6 +302,8 @@ def test_tpu_kernel_metadata_and_notebook_ast() -> None:
     assert "05_msa_supp_viral_rna" in joined
     assert "06_msa_supp_ncrna_rfam" in joined
     assert "07_msa_supp_animal_nonhuman" in joined
+    assert "| sudo bash" not in joined
+    assert "rclone-current-linux-amd64.zip" in joined
     # Ensure no raw secrets are embedded
     for forbidden in ("KGAT_", "GOCSPX-", "refresh_token", "client_secret", "1//0"):
         assert forbidden not in joined

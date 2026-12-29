@@ -4,7 +4,7 @@
   "runs_launched": 1,
   "completed_sessions": 0,
   "queue_cancels": 0,
-  "consecutive_errors": 1,
+  "consecutive_errors": 0,
   "last_launched_utc": "2026-12-26T05:38:15Z",
   "last_finished_utc": "2026-12-28T11:57:22Z",
   "paused": false,

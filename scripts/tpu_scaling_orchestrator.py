@@ -2,7 +2,7 @@
 """Isolated off-peak Kaggle TPU scheduler for EvoMRNA v4.0.0 scaling-law runs.
 
 Completely independent from the 2-lane CPU MSA bank scheduler (`orchestrator.py`).
-Targets the global Kaggle TPU off-peak trough (`04:00-08:59 UTC` = `11:00-15:59 UTC+7`)
+Targets the global Kaggle TPU off-peak window (`01:00-13:59 UTC`)
 with automatic queue-timeout retries inside the off-peak window and an 18h cooldown
 after successful TPU sessions.
 """
@@ -93,7 +93,7 @@ def step_tpu(
     max_runs = int(job.get("max_runs", 60))
     max_completed_sessions = int(job.get("max_completed_sessions", 10))
     min_interval_hours = float(job.get("min_launch_interval_hours", 18))
-    off_peak_hours = {int(h) for h in config.get("off_peak_utc_hours", [3, 4, 5, 6, 7, 8, 9])}
+    off_peak_hours = {int(h) for h in config.get("off_peak_utc_hours", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])}
     grace_min = float(config.get("launch_grace_minutes", 5))
     max_errors = int(config.get("max_consecutive_errors", 3))
 
