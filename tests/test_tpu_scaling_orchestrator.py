@@ -302,6 +302,8 @@ def test_tpu_kernel_metadata_and_notebook_ast() -> None:
     assert "05_msa_supp_viral_rna" in joined
     assert "06_msa_supp_ncrna_rfam" in joined
     assert "07_msa_supp_animal_nonhuman" in joined
+    assert "13_EVOMRNA_TPU_PLATFORM_v4.0.2.zip" in joined
+    assert "_resolve_latest_v40_zip" in joined
     assert "| sudo bash" not in joined
     assert "rclone-current-linux-amd64.zip" in joined
     # Ensure no raw secrets are embedded
@@ -337,7 +339,7 @@ def test_prebuild_tar_kernel_metadata_and_notebook_ast() -> None:
         "06_msa_supp_ncrna_rfam",
         "07_msa_supp_animal_nonhuman",
         "build_or_update_delta_cache",
-        "13_EVOMRNA_TPU_PLATFORM_v4.0.0.zip",
+        "13_EVOMRNA_TPU_PLATFORM_v4.0.2.zip",
         "[EVOMRNA_V4_PREBUILD_DONE] status=DONE",
         "tlabtool-rclone-private-cfg",
     ):
