@@ -5,25 +5,25 @@
   "nb09_done": false,
   "active_jobs": {
     "protein": null,
-    "mrna": "nb02"
+    "mrna": "nb09"
   },
   "lane_last_launched_utc": {
     "protein": "2026-12-28T06:52:41Z",
-    "mrna": "2026-12-29T20:06:25Z"
+    "mrna": "2026-12-30T06:44:48Z"
   },
   "lane_last_finished_utc": {
     "protein": "2026-12-28T22:38:21Z",
-    "mrna": "2026-12-29T20:06:25Z"
+    "mrna": "2026-12-30T06:44:48Z"
   },
   "last_launched_utc_by_job": {
     "nb_protein": "2026-12-28T06:52:41Z",
     "nb02": "2026-12-29T20:06:25Z",
-    "nb09": "2026-12-28T22:38:21Z"
+    "nb09": "2026-12-30T06:44:48Z"
   },
   "runs_launched": {
     "nb_protein": 6,
     "nb02": 5,
-    "nb09": 3
+    "nb09": 4
   },
   "consecutive_errors": {
     "nb_protein": 0,
@@ -40,9 +40,9 @@
     "protein": "",
     "mrna": ""
   },
-  "last_action": "launched_nb02",
+  "last_action": "launched_nb09",
   "lane_last_launched_job": {
-    "mrna": "nb02",
+    "mrna": "nb09",
     "protein": "nb_protein"
   }
 }
